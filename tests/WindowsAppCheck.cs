@@ -53,6 +53,30 @@ internal static class WindowsAppCheck
         Console.WriteLine("PASS: clipboard image files, PNG preference and legacy bitmap alpha");
     }
 
+    private static void CheckClipboardText()
+    {
+        const string text = "繁體中文，简体中文\r\n𠮷🙂";
+        const string converted = "羉砰いゅ";
+        var clipboard = new DataObject(DataFormats.Text, converted);
+        if ((string)clipboard.GetData(DataFormats.UnicodeText) != converted)
+            throw new Exception("Test fixture does not expose the lossy WPF text conversion");
+
+        var captured = new System.Collections.Generic.List<object>();
+        WindowsClipboard.ReadContent(clipboard, captured.Add, () => text);
+        if (!Object.Equals(captured.Single(), text))
+            throw new Exception("Legacy clipboard text was corrupted before sending");
+
+        captured.Clear();
+        clipboard.SetText(text, TextDataFormat.UnicodeText);
+        WindowsClipboard.ReadContent(clipboard, captured.Add, () =>
+            { throw new Exception("Explicit Unicode must take precedence over legacy text"); });
+        Frame frame = WindowsClipboard.ToFrame(captured.Single());
+        if (!frame.Data.SequenceEqual(System.Text.Encoding.UTF8.GetBytes(text)) ||
+                WindowsClipboard.ToClipboardData(frame).GetText(TextDataFormat.UnicodeText) != text)
+            throw new Exception("Unicode clipboard text did not survive the UTF-8 round trip");
+        Console.WriteLine("PASS: locale-aware legacy clipboard fallback and Unicode round trip");
+    }
+
     private static void CheckPixel(byte[] image, byte[] expected)
     {
         var decoded = new System.Windows.Media.Imaging.FormatConvertedBitmap(
@@ -74,6 +98,7 @@ internal static class WindowsAppCheck
     private static void Check(string path)
     {
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        CheckClipboardText();
         Directory.CreateDirectory(path);
         File.WriteAllText(Path.Combine(path, "settings.txt"), "0111");
         var history = new ClipHistory(Path.Combine(path, "history"));

@@ -12,6 +12,7 @@ using System.Windows.Threading;
 internal sealed class WindowsClipboard : IDisposable
 {
     private const int ClipboardUpdated = 0x031D;
+    private const uint CfUnicodeText = 13;
     private const string InternalFormat = "Clip.Bridge.Internal";
     private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
     private readonly HwndSource window;
@@ -50,7 +51,8 @@ internal sealed class WindowsClipboard : IDisposable
     {
         try
         {
-            ReadContent(Clipboard.GetDataObject(), submit);
+            uint sequence = GetClipboardSequenceNumber();
+            ReadContent(Clipboard.GetDataObject(), submit, () => ReadSystemText(sequence));
         }
         catch (ExternalException)
         {
@@ -64,7 +66,7 @@ internal sealed class WindowsClipboard : IDisposable
         retry.Stop();
     }
 
-    internal static void ReadContent(IDataObject clipboard, Action<object> submit)
+    internal static void ReadContent(IDataObject clipboard, Action<object> submit, Func<string> readSystemText = null)
     {
         if (clipboard == null || clipboard.GetDataPresent(InternalFormat, false)) return;
 
@@ -112,8 +114,41 @@ internal sealed class WindowsClipboard : IDisposable
             submit(DetachClipboardBitmap(bitmap));
             return;
         }
-        string text = clipboard.GetData(DataFormats.UnicodeText) as string;
+        string text = clipboard.GetData(DataFormats.UnicodeText, false) as string;
+        if (text == null)
+        {
+            if (clipboard.GetDataPresent(DataFormats.Text, false) || clipboard.GetDataPresent(DataFormats.OemText, false))
+            {
+                // Windows synthesizes Unicode using CF_LOCALE. WPF's ANSI fallback uses the process code page.
+                if (readSystemText != null) text = readSystemText();
+            }
+            else text = clipboard.GetData(DataFormats.UnicodeText) as string;
+        }
         if (!String.IsNullOrEmpty(text)) submit(text);
+    }
+
+    private static string ReadSystemText(uint sequence)
+    {
+        if (!OpenClipboard(IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            if (GetClipboardSequenceNumber() != sequence) return null;
+            IntPtr handle = GetClipboardData(CfUnicodeText);
+            if (handle == IntPtr.Zero) return null;
+            ulong capacity = GlobalSize(handle).ToUInt64() / sizeof(char);
+            if (capacity == 0) return null;
+            IntPtr address = GlobalLock(handle);
+            if (address == IntPtr.Zero) return null;
+            try
+            {
+                int length = (int)Math.Min(capacity, (ulong)Wire.TextLimit + 1);
+                string value = Marshal.PtrToStringUni(address, length);
+                int end = value.IndexOf('\0');
+                return end < 0 ? null : value.Substring(0, end);
+            }
+            finally { GlobalUnlock(handle); }
+        }
+        finally { CloseClipboard(); }
     }
 
     private static BitmapSource DetachClipboardBitmap(BitmapSource bitmap)
@@ -375,4 +410,28 @@ internal sealed class WindowsClipboard : IDisposable
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool RemoveClipboardFormatListener(IntPtr window);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenClipboard(IntPtr window);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseClipboard();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetClipboardSequenceNumber();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetClipboardData(uint format);
+
+    [DllImport("kernel32.dll")]
+    private static extern UIntPtr GlobalSize(IntPtr memory);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GlobalLock(IntPtr memory);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalUnlock(IntPtr memory);
 }

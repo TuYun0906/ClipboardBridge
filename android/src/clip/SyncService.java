@@ -453,7 +453,7 @@ public final class SyncService extends Service {
     }
 
     private void updateClipboardWatcher() {
-        background.enable((client != null || host != null) && prefs.getBoolean(Prefs.AUTO, false));
+        background.enable(client != null || host != null, prefs.getBoolean(Prefs.AUTO, false));
     }
 
     private void startHost() {
@@ -496,7 +496,7 @@ public final class SyncService extends Service {
     private void receive(Wire.Frame frame, java.util.function.Consumer<Wire.Frame> relay) throws IOException {
         Wire.Frame entry = frame;
         if (frame.kind < Wire.HISTORY_TEXT) {
-            clipboard.apply(frame);
+            clipboard.apply(frame, background);
             if (frame.kind != Wire.TEXT && !frame.saveImage) return;
         } else if (frame.kind != Wire.DELETE) {
             entry = new Wire.Frame(frame.kind == Wire.HISTORY_TEXT ? Wire.TEXT : Wire.IMAGE, frame.id, frame.data)
@@ -549,10 +549,30 @@ public final class SyncService extends Service {
                 client.replayWith(history::replay);
                 client.imageInventory(history::imageInventory);
                 client.configureDevices(localDeviceName, value -> updateRoster(connection, value));
+                client.configureSocket(SyncService::keepAlive);
                 client.start();
             }
         }
 
+    }
+
+    // A half-open connection can otherwise block the receive loop indefinitely.
+    private static void keepAlive(java.net.Socket socket) {
+        try {
+            socket.setKeepAlive(true);
+            // Linux TCP socket options, absent from the public Android OsConstants.
+            final int TCP_KEEPIDLE = 4, TCP_KEEPINTVL = 5, TCP_KEEPCNT = 6;
+            try (android.os.ParcelFileDescriptor copy = android.os.ParcelFileDescriptor.fromSocket(socket)) {
+                if (copy == null) return;
+                java.io.FileDescriptor fd = copy.getFileDescriptor();
+                int tcp = android.system.OsConstants.IPPROTO_TCP;
+                android.system.Os.setsockoptInt(fd, tcp, TCP_KEEPIDLE, 45);
+                android.system.Os.setsockoptInt(fd, tcp, TCP_KEEPINTVL, 10);
+                android.system.Os.setsockoptInt(fd, tcp, TCP_KEEPCNT, 3);
+            }
+        } catch (IOException | android.system.ErrnoException | RuntimeException unsupported) {
+            android.util.Log.w("ClipSync", "Using system TCP keepalive defaults");
+        }
     }
 
     private volatile Object currentConnection;

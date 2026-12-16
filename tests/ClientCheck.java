@@ -32,10 +32,16 @@ final class ClientCheck {
                 delivered.countDown();
             });
             if (deliveryCount.get() != 0) throw new AssertionError("Queued image shown as delivered");
+            java.util.concurrent.atomic.AtomicInteger configured = new java.util.concurrent.atomic.AtomicInteger();
+            client.configureSocket(socket -> {
+                if (!socket.isConnected() || socket.isClosed()) throw new AssertionError("Inactive transport");
+                configured.incrementAndGet();
+            });
             client.start();
             if (!received.await(12, TimeUnit.SECONDS)) throw new AssertionError("Reconnect timed out");
             if (!delivered.await(4, TimeUnit.SECONDS)) throw new AssertionError("No image delivery callback");
             if (!closed.await(4000, TimeUnit.MILLISECONDS)) throw new AssertionError("Peer did not finish");
+            if (configured.get() < 2) throw new AssertionError("Reconnect skipped socket configuration");
             if (deliveryCount.get() != 1) throw new AssertionError("Duplicate image delivery callback");
         }
     }

@@ -33,6 +33,9 @@ final class SyncClient implements Closeable {
     private byte[] refreshInventory;
     private String deviceName;
     private Consumer<String> roster;
+    private Consumer<java.net.Socket> configureSocket;
+
+    void configureSocket(Consumer<java.net.Socket> configure) { configureSocket = configure; }
     private final java.util.IdentityHashMap<Wire.Frame, Runnable> manualFailures = new java.util.IdentityHashMap<>();
 
     void configureDevices(String name, Consumer<String> update) {
@@ -124,6 +127,7 @@ final class SyncClient implements Closeable {
         while (!isClosed()) {
             boolean connected = false;
             try (TlsLink current = TlsLink.connect(host, port, pin, key, inventory, deviceName)) {
+                if (configureSocket != null) current.configureTransport(configureSocket);
                 synchronized (lock) {
                     if (closed) return;
                     link = current;

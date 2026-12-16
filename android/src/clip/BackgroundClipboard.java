@@ -18,7 +18,7 @@ final class BackgroundClipboard implements AutoCloseable {
     private final Runnable changed;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable reconnect = this::refresh;
-    private boolean enabled, bound;
+    private boolean enabled, bound, listen;
     private volatile IClipAgent active;
     private final Shizuku.OnBinderReceivedListener received = this::refresh;
     private final Shizuku.OnBinderDeadListener disconnected = () -> {
@@ -35,7 +35,7 @@ final class BackgroundClipboard implements AutoCloseable {
                 if (agent.watch(new IClipEvents.Stub() {
                     @Override public void onText(String text) { deliver(agent, text); }
                     @Override public void onImage(ParcelFileDescriptor image) { deliver(agent, image); }
-                })) active = agent;
+                }, listen)) active = agent;
             } catch (RemoteException | RuntimeException ignored) { active = null; }
             changed();
         }
@@ -55,15 +55,25 @@ final class BackgroundClipboard implements AutoCloseable {
         this.accept = accept;
         this.changed = changed;
         args = new Shizuku.UserServiceArgs(new ComponentName(context, ClipAgent.class))
-                .processNameSuffix("clipboard_agent").daemon(false).version(2);
+                .processNameSuffix("clipboard_agent").daemon(false).version(3);
         Shizuku.addBinderReceivedListenerSticky(received);
         Shizuku.addBinderDeadListener(disconnected);
         Shizuku.addRequestPermissionResultListener(permission);
     }
 
-    boolean ready() { return active != null; }
+    boolean ready() { return listen && active != null; }
 
-    void enable(boolean enabled) {
+    boolean writeText(String text) {
+        IClipAgent agent = active;
+        // Leave headroom for Binder metadata and concurrent transactions.
+        if (agent == null || text.length() > 240000) return false;
+        try { return agent.writeText(text); }
+        catch (RemoteException | RuntimeException failure) { return false; }
+    }
+
+    void enable(boolean enabled, boolean listen) {
+        if (this.listen != listen) disconnect();
+        this.listen = listen;
         this.enabled = enabled;
         refresh();
     }
@@ -88,7 +98,7 @@ final class BackgroundClipboard implements AutoCloseable {
     }
 
     private void deliver(IClipAgent agent, Object value) {
-        if (active == agent) accept.accept(value);
+        if (active == agent && listen) accept.accept(value);
         else if (value instanceof ParcelFileDescriptor) {
             try { ((ParcelFileDescriptor)value).close(); }
             catch (java.io.IOException ignored) { }

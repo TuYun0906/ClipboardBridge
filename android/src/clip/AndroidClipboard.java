@@ -93,12 +93,15 @@ final class AndroidClipboard {
     }
 
     // Image storage and validation run on the receiving worker before acknowledging the frame.
-    synchronized void apply(Wire.Frame frame) throws IOException {
+    void apply(Wire.Frame frame) throws IOException { apply(frame, null); }
+
+    synchronized void apply(Wire.Frame frame, BackgroundClipboard background) throws IOException {
         if (frame.expired()) throw new Wire.ExpiredImage();
         ClipData clip;
         if (frame.kind == Wire.TEXT) {
             String text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                     .decode(ByteBuffer.wrap(frame.data)).toString();
+            if (background != null && background.writeText(text)) return;
             clip = ClipData.newPlainText(remoteLabel, text);
         } else if (frame.kind == Wire.IMAGE) {
             String extension = ImageFormat.extension(frame.data);

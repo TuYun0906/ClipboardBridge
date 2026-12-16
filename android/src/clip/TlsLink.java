@@ -147,6 +147,10 @@ final class TlsLink implements Closeable {
         }
     }
 
+    void configureTransport(java.util.function.Consumer<Socket> configure) {
+        configure.accept(transport);
+    }
+
     private static void closeFailedHandshake(Socket transport, SSLSocket socket, Exception failure) {
         try { transport.close(); }
         catch (IOException closeFailure) { failure.addSuppressed(closeFailure); }

@@ -34,7 +34,7 @@ public final class ClipAgent extends IClipAgent.Stub {
         worker = new Handler(thread.getLooper());
     }
 
-    @Override public synchronized boolean watch(IClipEvents client) throws RemoteException {
+    @Override public synchronized boolean watch(IClipEvents client, boolean listen) throws RemoteException {
         int uid = Binder.getCallingUid();
         if (client == null || (owner != -1 && uid != owner)) return false;
         if (events != null) return false;
@@ -47,33 +47,59 @@ public final class ClipAgent extends IClipAgent.Stub {
             Class<?> contract = Class.forName("android.content.IClipboard");
             clipboard = Class.forName("android.content.IClipboard$Stub").getMethod("asInterface", IBinder.class)
                     .invoke(null, service);
-            Class<?> listenerType = Class.forName(LISTENER);
-            Binder callback = new Binder() {
-                @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
-                        throws RemoteException {
-                    if (code != IBinder.FIRST_CALL_TRANSACTION) return super.onTransact(code, data, reply, flags);
-                    data.enforceInterface(LISTENER);
-                    worker.removeCallbacks(read);
-                    worker.post(read);
-                    return true;
-                }
-            };
-            Object listener = Class.forName(LISTENER + "$Stub").getMethod("asInterface", IBinder.class)
-                    .invoke(null, callback);
             Class<?>[] signature = findSignature(contract);
-            Class<?>[] extended = new Class<?>[signature.length + 1];
-            extended[0] = listenerType;
-            System.arraycopy(signature, 0, extended, 1, signature.length);
-            listenerArgs = new Object[callArgs.length + 1];
-            listenerArgs[0] = listener;
-            System.arraycopy(callArgs, 0, listenerArgs, 1, callArgs.length);
-            removeListener = contract.getMethod("removePrimaryClipChangedListener", extended);
-            contract.getMethod("addPrimaryClipChangedListener", extended).invoke(clipboard, listenerArgs);
+            if (listen) registerListener(contract, signature);
             client.asBinder().linkToDeath(this::shutdown, 0);
             events = client;
             return true;
         } catch (ReflectiveOperationException | RuntimeException error) {
             Log.w("ClipAgent", "Clipboard listener unavailable", error);
+            return false;
+        } finally { Binder.restoreCallingIdentity(identity); }
+    }
+
+    private void registerListener(Class<?> contract, Class<?>[] signature) throws ReflectiveOperationException {
+        Class<?> listenerType = Class.forName(LISTENER);
+        Binder callback = new Binder() {
+            @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                    throws RemoteException {
+                if (code != IBinder.FIRST_CALL_TRANSACTION) return super.onTransact(code, data, reply, flags);
+                data.enforceInterface(LISTENER);
+                worker.removeCallbacks(read);
+                worker.post(read);
+                return true;
+            }
+        };
+        Object listener = Class.forName(LISTENER + "$Stub").getMethod("asInterface", IBinder.class)
+                .invoke(null, callback);
+        Class<?>[] extended = new Class<?>[signature.length + 1];
+        extended[0] = listenerType;
+        System.arraycopy(signature, 0, extended, 1, signature.length);
+        listenerArgs = new Object[callArgs.length + 1];
+        listenerArgs[0] = listener;
+        System.arraycopy(callArgs, 0, listenerArgs, 1, callArgs.length);
+        removeListener = contract.getMethod("removePrimaryClipChangedListener", extended);
+        contract.getMethod("addPrimaryClipChangedListener", extended).invoke(clipboard, listenerArgs);
+    }
+
+    @Override public synchronized boolean writeText(String text) {
+        if (Binder.getCallingUid() != owner || events == null || text == null || text.isEmpty()
+                || text.length() > Wire.TEXT_LIMIT / 2) return false;
+        long identity = Binder.clearCallingIdentity();
+        try {
+            Class<?>[] types = new Class<?>[callArgs.length + 1];
+            types[0] = ClipData.class;
+            System.arraycopy(getClip.getParameterTypes(), 0, types, 1, callArgs.length);
+            Object[] args = new Object[types.length];
+            args[0] = ClipData.newPlainText("clip.bridge.received", text);
+            System.arraycopy(callArgs, 0, args, 1, callArgs.length);
+            getClip.getDeclaringClass().getMethod("setPrimaryClip", types).invoke(clipboard, args);
+            ClipData result = (ClipData)getClip.invoke(clipboard, callArgs);
+            return result != null && result.getItemCount() > 0
+                    && "clip.bridge.received".equals(result.getDescription().getLabel())
+                    && text.equals(result.getItemAt(0).getText());
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            Log.w("ClipAgent", "Background clipboard write unavailable");
             return false;
         } finally { Binder.restoreCallingIdentity(identity); }
     }

@@ -16,6 +16,16 @@ internal static class WindowsAppCheck
         catch (Exception error) { Console.Error.WriteLine(error.Message + " " + error.StackTrace); Environment.ExitCode = 1; }
     }
 
+    private static void CheckManualOnly(Program program)
+    {
+        program.CaptureAutomatic("private-auto").GetAwaiter().GetResult();
+        if (program.History.Search("private-auto").Any() ||
+            program.History.Replay().Any(f => f.Kind == Wire.HistoryText &&
+                System.Text.Encoding.UTF8.GetString(f.Data) == "private-auto"))
+            throw new Exception("Disabled automatic capture leaked text into shared history");
+        Console.WriteLine("PASS: disabled automatic capture does not store or replay the clipboard");
+    }
+
     private static void CheckClipboardFormats(string path)
     {
         string imagePath = Path.Combine(path, "copied.png");
@@ -189,6 +199,7 @@ internal static class WindowsAppCheck
         CheckClipboardFormats(path);
         using (var program = new Program(app, path))
         {
+            CheckManualOnly(program);
             var window = app.Windows.OfType<MainWindow>().Single();
             window.ShowActivated = false;
             window.ShowInTaskbar = false;

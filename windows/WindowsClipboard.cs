@@ -18,11 +18,15 @@ internal sealed class WindowsClipboard : IDisposable
     private readonly HwndSource window;
     private readonly DispatcherTimer retry;
     private readonly Action<object> submit;
+    private bool enabled;
+    private uint ignoredSequence;
     private int attempts;
 
-    internal WindowsClipboard(Action<object> submit)
+    internal WindowsClipboard(Action<object> submit, bool enabled)
     {
         this.submit = submit;
+        this.enabled = enabled;
+        ignoredSequence = GetClipboardSequenceNumber();
         retry = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
         retry.Tick += delegate { Capture(); };
         window = new HwndSource(new HwndSourceParameters("Clipboard Bridge Listener")
@@ -37,9 +41,18 @@ internal sealed class WindowsClipboard : IDisposable
         }
     }
 
+    internal void SetEnabled(bool value)
+    {
+        if (enabled == value) return;
+        retry.Stop();
+        attempts = 0;
+        enabled = value;
+        if (enabled) ignoredSequence = GetClipboardSequenceNumber();
+    }
+
     private IntPtr OnMessage(IntPtr handle, int message, IntPtr wparam, IntPtr lparam, ref bool handled)
     {
-        if (message == ClipboardUpdated)
+        if (message == ClipboardUpdated && enabled && GetClipboardSequenceNumber() != ignoredSequence)
         {
             attempts = 0;
             retry.Start();
@@ -49,9 +62,10 @@ internal sealed class WindowsClipboard : IDisposable
 
     private void Capture()
     {
+        uint sequence = GetClipboardSequenceNumber();
+        if (!enabled || sequence == ignoredSequence) { retry.Stop(); return; }
         try
         {
-            uint sequence = GetClipboardSequenceNumber();
             ReadContent(Clipboard.GetDataObject(), submit, () => ReadSystemText(sequence));
         }
         catch (ExternalException)

@@ -39,12 +39,13 @@ final class AndroidClipboard {
     }
 
     // Called from the focused UI thread. It only takes a snapshot, leaving image I/O to a worker.
-    Object snapshot(boolean focused, boolean autoSend) {
-        if (!focused || !autoSend) return null;
+    Object snapshot(long enabledSince) {
         ClipData clip = manager.getPrimaryClip();
         if (clip == null || clip.getItemCount() == 0) return null;
         ClipDescription description = clip.getDescription();
         if (remoteLabel.contentEquals(String.valueOf(description.getLabel()))) return null;
+        long timestamp = description.getTimestamp();
+        if (enabledSince > 0 && timestamp <= enabledSince) return null;
         ClipData.Item item = clip.getItemAt(0);
         Object value;
         if (item.getUri() != null && description.hasMimeType("image/*"))
@@ -52,7 +53,6 @@ final class AndroidClipboard {
         else if (item.getText() != null)
             value = item.getText().toString();
         else return null;
-        long timestamp = description.getTimestamp();
         if (timestamp == lastTimestamp && value.equals(lastValue)) return null;
         lastTimestamp = timestamp;
         lastValue = value;

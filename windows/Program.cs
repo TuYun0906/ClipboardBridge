@@ -33,6 +33,7 @@ internal sealed class Program : IDisposable
     private IPAddress address;
     private bool disposed;
     private int historyUpdateQueued;
+    private volatile int captureVersion;
     private readonly System.Windows.Threading.DispatcherTimer feedbackTimer =
         new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
     private bool exiting;
@@ -141,7 +142,7 @@ internal sealed class Program : IDisposable
 
     private void Start()
     {
-        clipboard = new WindowsClipboard(content => QueueContent(content, Automatic));
+        clipboard = new WindowsClipboard(content => CaptureAutomatic(content), Automatic);
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("显示窗口", null, delegate { SetVisible(true); });
         menu.Items.Add("退出", null, delegate { exiting = true; app.Shutdown(); });
@@ -188,7 +189,12 @@ internal sealed class Program : IDisposable
         ClientMode = clientMode;
         RemoteAddress = remoteAddress;
         RemoteCode = remoteCode;
-        Automatic = automatic;
+        if (Automatic != automatic)
+        {
+            captureVersion++;
+            if (clipboard != null) clipboard.SetEnabled(automatic);
+            Automatic = automatic;
+        }
         CompressImages = compressImages;
         PublicMode = publicMode;
         History.SaveImages = saveImages;
@@ -352,7 +358,7 @@ internal sealed class Program : IDisposable
         int remaining = contents.Length, delivered = 0;
         SetFeedback(images ? "正在发送图片…" : "正在发送文字…");
         foreach (object content in contents)
-            QueueContent(content, true, success => app.Dispatcher.BeginInvoke(new Action(() =>
+            QueueContent(content, success => app.Dispatcher.BeginInvoke(new Action(() =>
             {
                 if (success) delivered++;
                 if (--remaining != 0) return;
@@ -362,18 +368,27 @@ internal sealed class Program : IDisposable
             })));
     }
 
-    private void QueueContent(object content, bool send, Action<bool> complete = null)
+    internal Task CaptureAutomatic(object content)
     {
-        bool starting = send && !started.Task.IsCompleted;
-        ISyncConnection target = send ? connection : null;
-        bool compress = send && CompressImages;
-        Task.Factory.StartNew(delegate
+        // Local history is replayed to peers. Manual-only mode must not capture it either.
+        return Automatic ? QueueContent(content) : Task.CompletedTask;
+    }
+
+    private Task QueueContent(object content, Action<bool> complete = null)
+    {
+        int version = captureVersion;
+        bool starting = !started.Task.IsCompleted;
+        ISyncConnection target = connection;
+        bool compress = CompressImages;
+        return Task.Factory.StartNew(delegate
         {
             try
             {
+                if (complete == null && version != captureVersion) return;
                 Frame frame = WindowsClipboard.ToFrame(content, compress).WithSource(DeviceName);
                 // Preserve a copy made while the history index is loading. Only the encoding queue waits.
                 if (starting && started.Task.Result) target = connection;
+                if (complete == null && version != captureVersion) return;
                 if (target != null)
                 {
                     if (frame.Kind == Wire.Image && History.SaveImages)

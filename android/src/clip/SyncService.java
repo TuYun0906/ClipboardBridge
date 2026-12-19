@@ -224,19 +224,27 @@ public final class SyncService extends Service {
         super.onDestroy();
     }
 
-    void send(Object snapshot) {
-        if (snapshot != null && !worker.post(() -> sendOnWorker(snapshot)) &&
-                snapshot instanceof android.os.ParcelFileDescriptor) {
+    private void send(Object snapshot) {
+        if (snapshot == null) return;
+        if (prefs.getBoolean(Prefs.AUTO, false) && worker.post(() -> {
+            if (prefs.getBoolean(Prefs.AUTO, false)) process(snapshot, client != null || host != null);
+            else closeSnapshot(snapshot);
+        })) return;
+        closeSnapshot(snapshot);
+    }
+
+    private static void closeSnapshot(Object snapshot) {
+        if (snapshot instanceof android.os.ParcelFileDescriptor) {
             try { ((android.os.ParcelFileDescriptor)snapshot).close(); }
             catch (IOException ignored) { }
         }
     }
 
     void readFocusedClipboard(boolean focused) {
-        if (background.ready()) return;
-        Object snapshot = clipboard.snapshot(focused, true);
-        boolean transmit = (client != null || host != null) && prefs.getBoolean(Prefs.AUTO, false);
-        if (snapshot != null) worker.post(() -> process(snapshot, transmit));
+        // Local history is shared on reconnect. Do not even read the system clip in manual mode.
+        if (!focused || !prefs.getBoolean(Prefs.AUTO, false) || background.ready() || history == null) return;
+        try { send(clipboard.snapshot(prefs.getLong(Prefs.AUTO_SINCE, 0))); }
+        catch (SecurityException denied) { android.util.Log.w("ClipSync", "Clipboard unavailable while changing focus"); }
     }
 
     boolean backgroundReady() { return background.ready(); }
@@ -321,10 +329,6 @@ public final class SyncService extends Service {
 
     AndroidClipboard clipboard() { return clipboard; }
 
-    private void sendOnWorker(Object snapshot) {
-        process(snapshot, true);
-    }
-
     private void process(Object snapshot, boolean transmit) { process(snapshot, transmit, false); }
 
     private void process(Object snapshot, boolean transmit, boolean confirmCapture) {
@@ -336,10 +340,11 @@ public final class SyncService extends Service {
         try {
             Wire.Frame frame = clipboard.makeFrame(snapshot, transmit && prefs.getBoolean(Prefs.COMPRESS, false))
                     .withSource(localDeviceName);
-            if (!transmit) { record(frame, true); return; }
+            if (!transmit) { if (prefs.getBoolean(Prefs.AUTO, false)) record(frame, true); return; }
             Wire.Frame outgoing = withImageHistory(frame);
             main.post(() -> {
                 if (destroyed) { if (manual != null) manual.accept(false); return; }
+                if (manual == null && !confirmCapture && !prefs.getBoolean(Prefs.AUTO, false)) return;
                 Runnable delivered = confirmCapture ? () -> main.post(this::showImageSent) : null;
                 if (manual != null) {
                     if (host != null) host.submit(outgoing, () -> manual.accept(true), () -> manual.accept(false));

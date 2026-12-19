@@ -304,8 +304,9 @@ public final class MainActivity extends Activity {
         authorize = Style.action(this, "授权 Shizuku 后台同步", false, this::requestBackgroundAccess);
         add(options, authorize, 4, dp(42));
         auto.setOnCheckedChangeListener((button, enabled) -> {
-            prefs.edit().putBoolean(Prefs.AUTO, enabled).apply();
-            if (enabled) captureFocused();
+            SharedPreferences.Editor settings = prefs.edit().putBoolean(Prefs.AUTO, enabled);
+            if (enabled) settings.putLong(Prefs.AUTO_SINCE, System.currentTimeMillis());
+            settings.apply();
             refreshStatus();
         });
         screenshotBubble = toggle(options, "截屏发送悬浮窗",

@@ -16,7 +16,7 @@ static class HistoryCheck
     static int Main(string[] args)
     {
         try { Run(args); return 0; }
-        catch (Exception error) { Console.Error.WriteLine(error.GetType().Name + " " + error.StackTrace); return 1; }
+        catch (Exception error) { Console.Error.WriteLine(error.GetType().Name + " " + error.Message + " " + error.StackTrace); return 1; }
     }
 
     static void Run(string[] args)
@@ -102,6 +102,51 @@ static class HistoryCheck
         Console.WriteLine("PASS: exact image deduplication, durable deletion, and content type filtering");
         CheckRetention(args[0], start);
         CheckDamagedHistory(args[0], start);
+        CheckBackgroundLoad(args[0], start);
+        // A short file must not allocate the payload length advertised by a broken header.
+        var header = new byte[21];
+        header[0] = Wire.Image; header[17] = 1; header[18] = 128;
+        using (var tiny = new ShortHistory(header))
+        {
+            try { Wire.ReadHistory(tiny); throw new Exception("Truncated image accepted"); }
+            catch (EndOfStreamException) { }
+        }
+        Console.WriteLine("PASS: truncated image rejected before allocating the declared payload");
+    }
+
+    private sealed class ShortHistory : MemoryStream
+    {
+        internal ShortHistory(byte[] bytes) : base(bytes) { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (buffer.Length >= 1024 * 1024) throw new Exception("Allocated a missing image");
+            return base.Read(buffer, offset, count);
+        }
+    }
+
+    static void CheckBackgroundLoad(string root, long start)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(root, "startup"));
+        // Same names and binary format as existing installs. Include a tombstone,
+        // a duplicate, a large photo and a Unicode preview crossing the 160-character boundary.
+        for (int i = 0; i < 300; i++)
+        {
+            var frame = DatedText(start + i, "payload" + (i == 13 ? 1 : i)).WithSource("source" + i);
+            if (i == 297) frame = DatedText(start + i, new string('字', 159) + "📋末尾");
+            if (i == 298) frame = new Frame(Wire.Image, frame.Id, new byte[512 * 1024]);
+            string key = ClipHistory.Key(frame.Id);
+            using (var f = File.Create(Path.Combine(dir.FullName, key + ".clip"))) Wire.WriteHistory(f, frame);
+            if (i == 37) File.WriteAllBytes(Path.Combine(dir.FullName, key + ".deleted"), new byte[0]);
+        }
+        var history = new ClipHistory(dir.FullName, true);
+        var result = history.Search("");
+        if (result.Length != 298 || result[0].Text != "payload299" || result[1].Kind != Wire.Image ||
+            result.Count(e => e.Text == "payload1" && e.Source == "source13") != 1 ||
+            result.Any(e => e.Text == "payload37") || history.ImageInventory().Length != Wire.IdSize)
+            throw new Exception("Background index lost entries, source, ordering or tombstones");
+        if (result[2].Label.Any(Char.IsSurrogate) || !result[2].Text.EndsWith("📋末尾"))
+            throw new Exception("Truncated history label split a Unicode surrogate pair");
+        Console.WriteLine("PASS: background load, retention, mixed payloads and complete Unicode labels");
     }
 
     static void CheckDamagedHistory(string root, long start)

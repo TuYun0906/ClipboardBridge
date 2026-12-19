@@ -178,6 +178,10 @@ final class Wire {
         in.readFully(id);
         int count = in.readInt();
         validateLength(kind, count);
+        // Only regular files and in-memory arrays expose a reliable remaining length.
+        if (count > 64 * 1024 && (source instanceof java.io.FileInputStream ||
+                source instanceof java.io.ByteArrayInputStream) && count > source.available())
+            throw new java.io.EOFException("Truncated history");
         byte[] data = new byte[count];
         in.readFully(data);
         return new Frame(kind, id, data);

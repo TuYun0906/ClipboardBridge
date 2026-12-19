@@ -19,6 +19,16 @@ final class AndroidHistoryCheck {
     }
 
     public static void main(String[] args) throws Exception {
+        byte[] header = new byte[21];
+        header[0] = Wire.IMAGE; header[17] = 1; header[18] = (byte)128;
+        java.io.InputStream shortFile = new java.io.ByteArrayInputStream(header) {
+            @Override public int read(byte[] buffer, int offset, int count) {
+                if (buffer.length >= 1024 * 1024) throw new AssertionError("Allocated a missing image");
+                return super.read(buffer, offset, count);
+            }
+        };
+        try { Wire.readHistory(shortFile); throw new AssertionError("Accepted truncated history"); }
+        catch (java.io.EOFException expected) { }
         File dir = new File(args[0], "android-history");
         ClipHistory history = new ClipHistory(dir, () -> true);
         for (int i = 0; i < 130; i++) history.apply(frame(Wire.TEXT, START + i, "第" + i + "条 Record"), true);

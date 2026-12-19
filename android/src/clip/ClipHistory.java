@@ -177,7 +177,7 @@ final class ClipHistory {
     }
 
     static Wire.Frame read(File file) throws IOException {
-        try (InputStream in = Files.newInputStream(file.toPath())) {
+        try (InputStream in = new FileInputStream(file)) {
             Wire.Frame frame = Wire.readHistory(in);
             if (frame == null) throw new IOException("Empty history entry");
             return frame;

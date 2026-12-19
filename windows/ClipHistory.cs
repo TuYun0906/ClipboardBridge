@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading.Tasks;
 
 internal sealed class ClipHistory
 {
@@ -25,7 +26,7 @@ internal sealed class ClipHistory
     private readonly SortedSet<Entry> ordered = new SortedSet<Entry>(Comparer<Entry>.Create(NewestFirst));
     private Entry[] snapshot;
     internal volatile bool SaveImages;
-    internal readonly System.Threading.Tasks.Task Ready;
+    internal readonly Task Ready;
 
     private static int NewestFirst(Entry a, Entry b)
     {
@@ -53,8 +54,8 @@ internal sealed class ClipHistory
     {
         this.directory = directory;
         Directory.CreateDirectory(directory);
-        if (background) Ready = System.Threading.Tasks.Task.Run((Action)Load);
-        else { Load(); Ready = System.Threading.Tasks.Task.FromResult(true); }
+        if (background) Ready = Task.Run((Action)Load);
+        else { Load(); Ready = Task.FromResult(true); }
     }
 
     private void Load()
@@ -64,20 +65,29 @@ internal sealed class ClipHistory
             string name = Path.GetFileNameWithoutExtension(path);
             if (name.Length == 32 && name.All(Uri.IsHexDigit)) deleted.Add(name.ToLowerInvariant());
         }
-        foreach (string path in Directory.GetFiles(directory, "*.clip"))
+        var files = new DirectoryInfo(directory).GetFiles("*.clip");
+        var loaded = new Entry[files.Length];
+        // Cold file opens dominate startup on Windows. Bound parallel reads for small
+        // clips, and hold only one large photo at a time. Publish in enumeration order.
+        const long small = 256 * 1024;
+        var options = new ParallelOptions { MaxDegreeOfParallelism = files.Length < 64 ? 1 : 4 };
+        Parallel.For(0, files.Length, options, i =>
         {
-            try
+            if (files[i].Length <= small) loaded[i] = LoadEntry(files[i].FullName);
+        });
+        for (int i = 0; i < files.Length; i++)
+        {
+            Entry entry = files[i].Length > small ? LoadEntry(files[i].FullName) : loaded[i];
+            if (entry == null) continue;
+            if (deleted.Contains(entry.Key) || entries.ContainsKey(entry.Key))
             {
-                Frame frame = Read(path);
-                if (frame == null || (frame.Kind != Wire.Text && frame.Kind != Wire.Image)) continue;
-                string key = Key(frame.Id);
-                if (deleted.Contains(key) || entries.ContainsKey(key)) { File.Delete(path); continue; }
-                var entry = Describe(path, key, frame);
-                entries.Add(key, entry);
-                ordered.Add(entry);
+                try { File.Delete(entry.Path); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                continue;
             }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            entries.Add(entry.Key, entry);
+            ordered.Add(entry);
         }
         // Populate from newest to oldest. A deletion must never remove the newer index entry.
         foreach (var entry in ordered.ToArray())
@@ -87,6 +97,18 @@ internal sealed class ClipHistory
             else index.Add(entry.ContentKey, entry);
         }
         TrimImages();
+    }
+
+    private static Entry LoadEntry(string path)
+    {
+        try
+        {
+            Frame frame = Read(path);
+            if (frame == null || (frame.Kind != Wire.Text && frame.Kind != Wire.Image)) return null;
+            return Describe(path, Key(frame.Id), frame);
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     internal static string Key(byte[] id) { return BitConverter.ToString(id).Replace("-", "").ToLowerInvariant(); }
@@ -226,8 +248,9 @@ internal sealed class ClipHistory
     private static Entry Describe(string path, string key, Frame frame)
     {
         string text = frame.Kind == Wire.Text ? Encoding.UTF8.GetString(frame.Data) : "图片";
-        string label = text.Replace('\r', ' ').Replace('\n', ' ');
-        if (label.Length > 160) label = label.Substring(0, 160) + "…";
+        string label = text.Length <= 160 ? text :
+            text.Substring(0, Char.IsHighSurrogate(text[159]) ? 159 : 160) + "…";
+        label = label.Replace('\r', ' ').Replace('\n', ' ');
         long? stamp = CopyTimestamp(key);
         string contentKey = text;
         if (frame.Kind == Wire.Image)

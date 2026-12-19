@@ -180,6 +180,10 @@ internal static class Wire
         byte[] size = ReadExactly(input, 4);
         int count = (size[0] << 24) | (size[1] << 16) | (size[2] << 8) | size[3];
         ValidateLength(kind, count);
+        // File-backed history can be truncated after a crash. Never use a network
+        // stream's available bytes as the size of a complete frame.
+        if (count > 64 * 1024 && input.CanSeek && count > input.Length - input.Position)
+            throw new EndOfStreamException("Truncated message");
         return new Frame((byte)kind, id, ReadExactly(input, count));
     }
 

@@ -20,14 +20,50 @@ internal sealed class ClipHistory
     private readonly string directory;
     private readonly Dictionary<string, Entry> entries = new Dictionary<string, Entry>();
     private readonly HashSet<string> deleted = new HashSet<string>();
+    private readonly Dictionary<string, Entry> texts = new Dictionary<string, Entry>(StringComparer.Ordinal);
+    private readonly Dictionary<string, Entry> images = new Dictionary<string, Entry>(StringComparer.Ordinal);
+    private readonly SortedSet<Entry> ordered = new SortedSet<Entry>(Comparer<Entry>.Create(NewestFirst));
+    private Entry[] snapshot;
     internal volatile bool SaveImages;
+    internal readonly System.Threading.Tasks.Task Ready;
 
-    internal ClipHistory(string directory)
+    private static int NewestFirst(Entry a, Entry b)
+    {
+        int valid = b.CopyTime.HasValue.CompareTo(a.CopyTime.HasValue);
+        return valid != 0 ? valid : String.CompareOrdinal(b.Key, a.Key);
+    }
+
+    private Dictionary<string, Entry> Index(Entry entry) { return entry.Kind == Wire.Image ? images : texts; }
+
+    private void Add(Entry entry)
+    {
+        entries.Add(entry.Key, entry);
+        ordered.Add(entry);
+        Index(entry)[entry.ContentKey] = entry;
+        snapshot = null;
+    }
+
+    private Entry[] Snapshot()
+    {
+        Ready.GetAwaiter().GetResult();
+        lock (entries) return snapshot ?? (snapshot = ordered.ToArray());
+    }
+
+    internal ClipHistory(string directory, bool background = false)
     {
         this.directory = directory;
         Directory.CreateDirectory(directory);
+        if (background) Ready = System.Threading.Tasks.Task.Run((Action)Load);
+        else { Load(); Ready = System.Threading.Tasks.Task.FromResult(true); }
+    }
+
+    private void Load()
+    {
         foreach (string path in Directory.GetFiles(directory, "*.deleted"))
-            deleted.Add(Path.GetFileNameWithoutExtension(path));
+        {
+            string name = Path.GetFileNameWithoutExtension(path);
+            if (name.Length == 32 && name.All(Uri.IsHexDigit)) deleted.Add(name.ToLowerInvariant());
+        }
         foreach (string path in Directory.GetFiles(directory, "*.clip"))
         {
             try
@@ -36,12 +72,20 @@ internal sealed class ClipHistory
                 if (frame == null || (frame.Kind != Wire.Text && frame.Kind != Wire.Image)) continue;
                 string key = Key(frame.Id);
                 if (deleted.Contains(key) || entries.ContainsKey(key)) { File.Delete(path); continue; }
-                entries.Add(key, Describe(path, key, frame));
+                var entry = Describe(path, key, frame);
+                entries.Add(key, entry);
+                ordered.Add(entry);
             }
             catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
-        foreach (var group in entries.Values.GroupBy(e => new { e.Kind, e.ContentKey }).ToArray())
-            foreach (var old in group.OrderByDescending(e => Order(e.Key), StringComparer.Ordinal).Skip(1)) Delete(old.Key);
+        // Populate from newest to oldest. A deletion must never remove the newer index entry.
+        foreach (var entry in ordered.ToArray())
+        {
+            var index = Index(entry);
+            if (index.ContainsKey(entry.ContentKey)) Delete(entry.Key);
+            else index.Add(entry.ContentKey, entry);
+        }
         TrimImages();
     }
 
@@ -53,8 +97,6 @@ internal sealed class ClipHistory
         return stamp >= 1577836800000L && stamp <= 4102444800000L ? (long?)stamp : null;
     }
 
-    private static string Order(string key) { return (CopyTimestamp(key).HasValue ? "1" : "0") + key; }
-
     internal static Frame Read(string path)
     {
         using (var stream = File.OpenRead(path)) return Wire.ReadHistory(stream);
@@ -62,6 +104,7 @@ internal sealed class ClipHistory
 
     internal Frame[] Apply(Frame frame, bool local)
     {
+        Ready.GetAwaiter().GetResult();
         lock (entries)
         {
             string key = Key(frame.Id);
@@ -73,8 +116,8 @@ internal sealed class ClipHistory
             string path = Path.Combine(directory, key + ".clip");
             var entry = Describe(path, key, frame);
             var changes = new List<Frame>();
-            var duplicate = entries.Values.FirstOrDefault(e => e.Kind == entry.Kind && e.ContentKey == entry.ContentKey);
-            if (duplicate != null && String.CompareOrdinal(Order(duplicate.Key), Order(key)) > 0)
+            Entry duplicate;
+            if (Index(entry).TryGetValue(entry.ContentKey, out duplicate) && NewestFirst(duplicate, entry) < 0)
             {
                 if (Delete(key)) changes.Add(Tombstone(key));
                 return changes.ToArray();
@@ -87,7 +130,7 @@ internal sealed class ClipHistory
                 File.Move(pending, path);
             }
             finally { File.Delete(pending); }
-            entries.Add(key, entry);
+            Add(entry);
             changes.Add(new Frame(frame.Kind == Wire.Text ? Wire.HistoryText : Wire.HistoryImage, frame.Id, frame.Data)
                 .WithSource(frame.Source));
             if (duplicate != null && Delete(duplicate.Key)) changes.Add(Tombstone(duplicate.Key));
@@ -98,6 +141,7 @@ internal sealed class ClipHistory
 
     internal Frame[] Edit(string key, Frame replacement)
     {
+        Ready.GetAwaiter().GetResult();
         lock (entries)
         {
             Entry previous;
@@ -118,31 +162,38 @@ internal sealed class ClipHistory
     internal Entry[] Search(string query, DateTime? from = null, DateTime? through = null, byte? kind = null)
     {
         string term = query.Trim();
-        lock (entries)
-            return entries.Values.OrderByDescending(e => Order(e.Key), StringComparer.Ordinal)
-                .Where(e => (!kind.HasValue || e.Kind == kind.Value) && (!from.HasValue || e.CopyTime >= from.Value.Date) &&
-                    (!through.HasValue || e.CopyTime.HasValue && e.CopyTime.Value.Date <= through.Value.Date) &&
-                    e.Text.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0).ToArray();
+        var all = Snapshot();
+        if (term.Length == 0 && !from.HasValue && !through.HasValue && !kind.HasValue)
+            return (Entry[])all.Clone();
+        return Array.FindAll(all, e => (!kind.HasValue || e.Kind == kind.Value) &&
+            (!from.HasValue || e.CopyTime >= from.Value.Date) &&
+            (!through.HasValue || e.CopyTime.HasValue && e.CopyTime.Value.Date <= through.Value.Date) &&
+            (term.Length == 0 || e.Text.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0));
     }
 
     internal byte[] ImageInventory()
     {
+        Ready.GetAwaiter().GetResult();
         lock (entries)
-            return entries.Values.Where(e => e.Kind == Wire.Image).Take(ImageHistoryLimit)
-                .SelectMany(e => Tombstone(e.Key).Id).ToArray();
+            return images.Values.Take(ImageHistoryLimit).SelectMany(e => Tombstone(e.Key).Id).ToArray();
     }
 
     internal IEnumerable<Frame> Replay()
     {
+        Ready.GetAwaiter().GetResult();
         string[] tombstones;
-        Entry[] snapshot;
-        lock (entries) { tombstones = deleted.ToArray(); snapshot = Search(""); }
+        Entry[] current;
+        lock (entries) { tombstones = deleted.ToArray(); current = Snapshot(); }
         foreach (string key in tombstones) yield return Tombstone(key);
-        foreach (Entry entry in snapshot)
+        foreach (Entry entry in current)
         {
             Frame frame;
-            lock (entries) frame = entries.ContainsKey(entry.Key) ? Read(entry.Path) : null;
-            if (frame != null) yield return new Frame(frame.Kind == Wire.Text ? Wire.HistoryText : Wire.HistoryImage, frame.Id, frame.Data).WithSource(frame.Source);
+            try { frame = Read(entry.Path); }
+            catch (IOException) { continue; }
+            catch (UnauthorizedAccessException) { continue; }
+            if (frame == null || frame.Kind != entry.Kind || Key(frame.Id) != entry.Key) continue;
+            lock (entries) if (!entries.ContainsKey(entry.Key)) continue;
+            yield return new Frame(frame.Kind == Wire.Text ? Wire.HistoryText : Wire.HistoryImage, frame.Id, frame.Data).WithSource(frame.Source);
         }
     }
 
@@ -162,6 +213,11 @@ internal sealed class ClipHistory
         if (entries.TryGetValue(key, out entry))
         {
             entries.Remove(key);
+            ordered.Remove(entry);
+            var index = Index(entry);
+            Entry indexed;
+            if (index.TryGetValue(entry.ContentKey, out indexed) && indexed == entry) index.Remove(entry.ContentKey);
+            snapshot = null;
             try { File.Delete(entry.Path); } catch (IOException) { }
         }
         return true;
@@ -189,8 +245,8 @@ internal sealed class ClipHistory
     private IEnumerable<Frame> TrimImages()
     {
         var changes = new List<Frame>();
-        var overflow = entries.Values.Where(e => e.Kind == Wire.Image)
-            .OrderByDescending(e => Order(e.Key), StringComparer.Ordinal).Skip(ImageHistoryLimit).ToArray();
+        if (images.Count <= ImageHistoryLimit) return changes;
+        var overflow = images.Values.OrderBy(e => e, ordered.Comparer).Skip(ImageHistoryLimit).ToArray();
         foreach (Entry entry in overflow)
             if (Delete(entry.Key)) changes.Add(Tombstone(entry.Key));
         return changes;

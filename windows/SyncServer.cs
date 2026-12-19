@@ -330,7 +330,8 @@ internal sealed class SyncServer : ISyncConnection
                         lock (gate)
                         {
                             if (peer.Link != link) throw new IOException("Connection changed");
-                            urgent = peer.Images.Count > 0 ? TakeDelivery(peer) : null;
+                            if (peer.Pending != null && peer.Pending != peer.Sent) urgent = peer.Sent = peer.Pending;
+                            else urgent = peer.Images.Count > 0 ? TakeDelivery(peer) : null;
                         }
                         if (urgent != null) link.Send(urgent);
                         link.Send(entry);

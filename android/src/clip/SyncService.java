@@ -38,7 +38,7 @@ public final class SyncService extends Service {
     private HandlerThread io;
     private Handler worker;
     private AndroidClipboard clipboard;
-    private ClipHistory history;
+    private volatile ClipHistory history;
     private BackgroundClipboard background;
     private MediaWatcher media;
     private volatile SyncClient client;
@@ -157,10 +157,19 @@ public final class SyncService extends Service {
         localDeviceName = readDeviceName();
         screenshot = new ScreenshotBubble(this, main);
         clipboard = new AndroidClipboard(this);
-        history = new ClipHistory(this);
         io = new HandlerThread("clipboard-media");
         io.start();
         worker = new Handler(io.getLooper());
+        // Queue this first so copies, edits and media work always run after the initial scan.
+        worker.post(() -> {
+            history = new ClipHistory(new java.io.File(getFilesDir(), "history"),
+                    () -> prefs.getBoolean(ClipHistory.SAVE_IMAGES, false));
+            main.post(() -> {
+                if (destroyed) return;
+                applySettings();
+                sendBroadcast(new Intent(HISTORY).setPackage(getPackageName()));
+            });
+        });
         media = new MediaWatcher(this, worker, image -> process(image, true, true));
         background = new BackgroundClipboard(this, this::send,
                 () -> sendBroadcast(new Intent(STATUS).setPackage(getPackageName())));
@@ -232,31 +241,9 @@ public final class SyncService extends Service {
 
     boolean backgroundReady() { return background.ready(); }
 
-    void loadHistory(java.util.function.Consumer<java.util.List<ClipHistory.Entry>> callback) {
-        worker.post(() -> {
-            java.util.List<ClipHistory.Entry> entries = history.entries();
-            main.post(() -> callback.accept(entries));
-        });
-    }
-
-    void loadHistoryImage(ClipHistory.Entry entry, int maxSide,
-            java.util.function.Consumer<android.graphics.Bitmap> callback) {
-        worker.post(() -> {
-            android.graphics.Bitmap bitmap = null;
-            try {
-                byte[] bytes = ClipHistory.read(entry.file).data;
-                android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
-                options.inJustDecodeBounds = true;
-                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
-                options.inJustDecodeBounds = false;
-                options.inSampleSize = 1;
-                while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize > maxSide)
-                    options.inSampleSize *= 2;
-                bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
-            } catch (IOException | RuntimeException ignored) { }
-            android.graphics.Bitmap result = bitmap;
-            main.post(() -> callback.accept(result));
-        });
+    java.util.List<ClipHistory.Entry> historySnapshot() {
+        ClipHistory current = history;
+        return current == null ? null : current.entries();
     }
 
     void deleteHistory(java.util.List<String> keys) {
@@ -274,7 +261,7 @@ public final class SyncService extends Service {
     }
 
     void editHistory(ClipHistory.Entry entry, String text, java.util.function.Consumer<String> callback) {
-        worker.post(() -> {
+        if (!worker.post(() -> {
             String error;
             try {
                 java.util.List<Wire.Frame> changes = history.edit(entry.key, clipboard.makeFrame(text));
@@ -286,7 +273,7 @@ public final class SyncService extends Service {
             }
             String result = error;
             main.post(() -> callback.accept(result));
-        });
+        })) callback.accept("同步服务已停止");
     }
 
     private void record(Wire.Frame frame, boolean local) {
@@ -308,8 +295,14 @@ public final class SyncService extends Service {
         historyChanged(changes);
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean historyNoticeQueued = new java.util.concurrent.atomic.AtomicBoolean();
+
     private void historyChanged(java.util.List<Wire.Frame> changes) {
-        if (!changes.isEmpty()) sendBroadcast(new Intent(HISTORY).setPackage(getPackageName()));
+        if (changes.isEmpty() || !historyNoticeQueued.compareAndSet(false, true)) return;
+        main.postDelayed(() -> {
+            historyNoticeQueued.set(false);
+            if (!destroyed) sendBroadcast(new Intent(HISTORY).setPackage(getPackageName()));
+        }, 75);
     }
 
     void copyHistory(ClipHistory.Entry entry, java.util.function.Consumer<Boolean> callback) {
@@ -433,6 +426,7 @@ public final class SyncService extends Service {
     private void applySettings() {
         screenshot.enable(prefs.getBoolean(Prefs.SCREENSHOT_BUBBLE, false));
         if (screenshot.isVisible()) dismissImagePopup();
+        if (history == null || destroyed) return;
         boolean hostMode = prefs.getBoolean(Prefs.HOST, false);
         if (hostMode != hosting) {
             screenshot.sendFailed();

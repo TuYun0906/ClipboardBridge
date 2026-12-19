@@ -13,7 +13,13 @@ static class HistoryCheck
         return new Frame(Wire.Text, id, Encoding.UTF8.GetBytes("完全相同的文字"));
     }
 
-    static void Main(string[] args)
+    static int Main(string[] args)
+    {
+        try { Run(args); return 0; }
+        catch (Exception error) { Console.Error.WriteLine(error.GetType().Name + " " + error.StackTrace); return 1; }
+    }
+
+    static void Run(string[] args)
     {
         var first = new ClipHistory(Path.Combine(args[0], "first"));
         var second = new ClipHistory(Path.Combine(args[0], "second"));
@@ -95,6 +101,32 @@ static class HistoryCheck
             throw new Exception("History migration or content type filter failed");
         Console.WriteLine("PASS: exact image deduplication, durable deletion, and content type filtering");
         CheckRetention(args[0], start);
+        CheckDamagedHistory(args[0], start);
+    }
+
+    static void CheckDamagedHistory(string root, long start)
+    {
+        string dir = Path.Combine(root, "damaged");
+        var history = new ClipHistory(dir);
+        var intact = DatedText(start, "healthy");
+        history.Apply(intact, true);
+        File.WriteAllText(Path.Combine(dir, "partial.deleted"), "");
+        File.WriteAllBytes(Path.Combine(dir, "truncated.clip"), new byte[]{2, 1});
+        history = new ClipHistory(dir);
+        if (history.Replay().Single().Kind != Wire.HistoryText)
+            throw new Exception("Unrelated files must not block replay");
+        var vanished = DatedText(start + 1, "removed");
+        history.Apply(vanished, true);
+        File.Delete(Path.Combine(dir, ClipHistory.Key(vanished.Id) + ".clip"));
+        if (!history.Replay().Single().Id.SequenceEqual(intact.Id))
+            throw new Exception("One missing file must not disconnect a peer");
+        var replacement = DatedText(start + 2, "healthy").WithSource("tablet");
+        history.Apply(replacement, false);
+        if (history.Search("HEALTHY").Single().Source != "tablet") throw new Exception("Stale source after replacement");
+        history.Apply(ClipHistory.Tombstone(ClipHistory.Key(replacement.Id)), true);
+        history.Apply(DatedText(start + 3, "healthy"), true);
+        if (history.Search("healthy").Length != 1) throw new Exception("Index retained a deleted entry");
+        Console.WriteLine("PASS: replay tolerates damaged and missing files, updated sources and re-copy");
     }
 
     static void CheckRetention(string root, long start)

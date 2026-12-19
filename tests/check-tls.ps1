@@ -51,7 +51,7 @@ try {
     }
     if (!$server.WaitForExit(6000)) { throw 'Server did not finish' }
     if ($server.ExitCode) { throw $server.StandardError.ReadToEnd() }
-    'PASS: authenticated frame exchange, incorrect pin and key rejection, and latest-frame retry'
+    'PASS: authenticated frame exchange, incorrect pin and key rejection, latest-frame retry, and live text priority during replay'
 } finally {
     if (!$server.HasExited) { $server.Kill() }
     $server.Dispose()

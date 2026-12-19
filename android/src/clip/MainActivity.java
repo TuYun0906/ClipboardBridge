@@ -24,11 +24,8 @@ import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
-import java.time.ZonedDateTime;
-import java.time.format.DateTimeFormatter;
 import rikka.shizuku.Shizuku;
 
 public final class MainActivity extends Activity {
@@ -37,9 +34,48 @@ public final class MainActivity extends Activity {
     private ClipboardManager clipboard;
     private TextView status, mediaHint, authorize, bannerPermission;
     private EditText host, pair;
+    private View statusDot;
     private TextView hostAddress, hostCode;
     private Switch media, internet, auto, screenshotBubble;
     private boolean updating, configuredMode, capturePermissionPending;
+    private final java.util.Set<Dialog> dialogs = new java.util.LinkedHashSet<>();
+    private HistoryDialog historyDialog;
+    private EditText draft;
+    private ClipHistory.Entry editing;
+    private java.util.concurrent.CompletableFuture<String> pendingSave;
+
+    // Keep potentially large drafts in memory, outside the saved-state Binder transaction.
+    private static final class ScreenState {
+        HistoryDialog.State history;
+        String text;
+        ClipHistory.Entry entry;
+        java.util.concurrent.CompletableFuture<String> pending;
+    }
+
+    @Override public Object onRetainNonConfigurationInstance() {
+        ScreenState state = new ScreenState();
+        if (historyDialog != null) state.history = historyDialog.state();
+        if (draft != null) {
+            state.text = draft.getText().toString();
+            state.entry = editing;
+            state.pending = pendingSave;
+        }
+        return state;
+    }
+
+    @Override protected void onDestroy() {
+        for (Dialog dialog : new java.util.ArrayList<>(dialogs)) dialog.dismiss();
+        dialogs.clear();
+        super.onDestroy();
+    }
+
+    private void track(Dialog dialog) {
+        dialog.setOwnerActivity(this);
+        dialog.getWindow().getDecorView().addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View view) { dialogs.add(dialog); }
+            @Override public void onViewDetachedFromWindow(View view) { dialogs.remove(dialog); }
+        });
+    }
     private final ClipboardManager.OnPrimaryClipChangedListener clipChanges = this::captureFocused;
     private final BroadcastReceiver statusChanges = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
@@ -60,7 +96,22 @@ public final class MainActivity extends Activity {
         clipboard = getSystemService(ClipboardManager.class);
         configuredMode = prefs.getBoolean(Prefs.INTERNET, false);
         buildScreen();
-        if (savedState == null) findViewById(android.R.id.content).post(() -> openAction(getIntent()));
+        ScreenState previous = (ScreenState)getLastNonConfigurationInstance();
+        if (savedState == null) {
+            findViewById(android.R.id.content).post(() -> {
+                if (!isFinishing() && !isDestroyed()) openAction(getIntent());
+            });
+        } else if (previous != null) {
+            if (previous.history != null) showHistory(previous.history);
+            if (previous.text != null) {
+                if (previous.entry == null) {
+                    sendText();
+                    draft.setText(previous.text);
+                } else if (SyncService.running != null) {
+                    previewHistoryText(SyncService.running, previous.entry, previous.text, previous.pending);
+                }
+            }
+        }
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -81,6 +132,7 @@ public final class MainActivity extends Activity {
         filter.addAction(SyncService.HISTORY);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(statusChanges, filter, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(statusChanges, filter);
+        if (refreshHistory != null) refreshHistory.run();
     }
 
     @Override protected void onResume() {
@@ -116,7 +168,7 @@ public final class MainActivity extends Activity {
         scroll.setBackgroundColor(Style.BACKGROUND);
         scroll.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
                 view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
             }
             return insets;
@@ -127,36 +179,69 @@ public final class MainActivity extends Activity {
             getWindow().setStatusBarColor(Style.INK);
             getWindow().setNavigationBarColor(Color.BLACK);
         }
+        int width = getResources().getConfiguration().screenWidthDp;
+        boolean wide = width >= 720;
+        boolean narrow = width < 360;
         LinearLayout root = Style.column(this);
-        root.setPadding(dp(20), dp(24), dp(20), dp(24));
+        int side = dp(wide ? 26 : narrow ? 12 : 16);
+        root.setPadding(side, dp(18), side, dp(10));
         root.setFocusableInTouchMode(true);
-        scroll.addView(root);
+        android.widget.FrameLayout.LayoutParams content = new android.widget.FrameLayout.LayoutParams(
+                width > 1000 ? dp(1000) : -1, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        scroll.addView(root, content);
 
-        TextView title = Style.label(this, "跨设备剪贴板", 32, Style.INK, true);
-        root.addView(title);
-        status = Style.label(this, "等待连接", 14, Style.BLUE, true);
-        add(root, status, 6, -2);
-        TextView help = Style.label(this, "如何上手", 13, Style.BLUE, true);
-        help.setGravity(Gravity.CENTER_VERTICAL);
-        help.setFocusable(true);
-        help.setOnClickListener(view -> showHelp());
-        LinearLayout.LayoutParams helpParams = new LinearLayout.LayoutParams(-2, dp(44));
-        root.addView(help, helpParams);
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        android.widget.ImageView logo = new android.widget.ImageView(this);
+        logo.setImageResource(getResources().getIdentifier("clip_icon", "drawable", getPackageName()));
+        int dimension = dp(narrow ? 34 : 42);
+        header.addView(logo, dimension, dimension);
+        LinearLayout identity = Style.column(this);
+        identity.setPadding(dp(9), 0, dp(4), 0);
+        TextView title = Style.label(this, "跨设备剪贴板", narrow ? 19 : 22, Style.INK, true);
+        title.setSingleLine();
+        title.setAutoSizeTextTypeUniformWithConfiguration(14, narrow ? 19 : 22, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        identity.addView(title);
+        LinearLayout connectionState = new LinearLayout(this);
+        connectionState.setGravity(Gravity.CENTER_VERTICAL);
+        statusDot = new View(this);
+        statusDot.setBackground(Style.surface(this, 0xffde9631, 4));
+        connectionState.addView(statusDot, dp(7), dp(7));
+        status = Style.label(this, "等待连接", 13, Style.MUTED, false);
+        status.setPadding(dp(6), 0, 0, 0);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        connectionState.addView(status);
+        add(identity, connectionState, 2, -2);
+        header.addView(identity, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView help = Style.action(this, "如何上手", false, this::showHelp);
+        help.setTextColor(Style.MUTED);
+        help.setTextSize(13);
+        help.setBackground(Style.ripple(this, Color.TRANSPARENT, 10));
+        help.setPadding(dp(6), 0, dp(4), 0);
+        if (!narrow) Style.icon(help, "help", Style.MUTED, 16);
+        header.addView(help, -2, dp(44));
+        add(root, header, 0, -2);
 
         LinearLayout sending = new LinearLayout(this);
-        equal(sending, Style.action(this, "发送文字", true, this::sendText));
-        equal(sending, Style.action(this, "选择图片", false, this::selectImage));
-        equal(sending, Style.action(this, "历史记录", false, this::showHistory));
-        add(root, sending, 20, dp(48));
+        equal(sending, Style.shortcut(this, "发送文字", "send", true, this::sendText));
+        equal(sending, Style.shortcut(this, "选择图片", "image", false, this::selectImage));
+        equal(sending, Style.shortcut(this, "历史记录", "history", false, this::showHistory));
+        add(root, sending, 18, dp(76));
         LinearLayout devices = new LinearLayout(this);
-        equal(devices, Style.action(this, "在线设备", false, this::showDevices));
-        equal(devices, Style.action(this, "刷新记录", false, () -> {
+        TextView online = Style.action(this, "在线设备", false, this::showDevices);
+        TextView refresh = Style.action(this, "刷新记录", false, () -> {
             SyncService service = SyncService.running;
             Toast.makeText(this, service == null ? "同步服务正在启动" : service.refreshHistory(), Toast.LENGTH_SHORT).show();
-        }));
-        add(root, devices, 8, dp(46));
+        });
+        Style.centerIcon(online, "device");
+        Style.centerIcon(refresh, "refresh");
+        equal(devices, online);
+        equal(devices, refresh);
+        add(root, devices, 8, dp(44));
 
-        LinearLayout connection = card(root, "连接");
+        LinearLayout sections = wide ? new LinearLayout(this) : Style.column(this);
+        add(root, sections, 0, -2);
+        LinearLayout connection = card(sections, "连接", "link");
         boolean isHost = prefs.getBoolean(Prefs.HOST, false);
         Switch role = toggle(connection, "作为主机", isHost);
         LinearLayout clientFields = Style.column(this);
@@ -207,7 +292,7 @@ public final class MainActivity extends Activity {
             host.setText(prefs.getString(enabled ? Prefs.WAN : Prefs.LAN, ""));
         });
 
-        LinearLayout options = card(root, "同步与历史");
+        LinearLayout options = card(sections, "同步与历史", "settings");
         Switch saveImages = toggle(options, "历史记录保存图片",
                 prefs.getBoolean(ClipHistory.SAVE_IMAGES, false));
         saveImages.setOnCheckedChangeListener((button, enabled) ->
@@ -294,7 +379,7 @@ public final class MainActivity extends Activity {
     }
 
     private static String connectionHint(boolean publicMode) {
-        return publicMode ? "Tailscale 地址或映射地址:端口" : "电脑的局域网地址";
+        return publicMode ? "Tailscale 地址或映射地址及端口" : "主机的局域网地址";
     }
 
     private void refreshBannerPermission() {
@@ -365,9 +450,11 @@ public final class MainActivity extends Activity {
         EditText entry = field("输入要发送的文字", "");
         entry.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         entry.setMinLines(3);
+        entry.setMaxLines(8);
         LinearLayout body = dialogBody("发送文字");
-        add(body, entry, 0, -2);
+        body.addView(entry, new LinearLayout.LayoutParams(-1, -2, 1));
         Dialog dialog = appDialog(body);
+        trackDraft(dialog, entry, null);
         dialogActions(body, dialog, "取消", "发送", () -> {
             String text = entry.getText().toString();
             if (text.isEmpty()) { entry.setError("请输入文字"); return; }
@@ -375,6 +462,14 @@ public final class MainActivity extends Activity {
             dialog.dismiss();
         });
         showDialog(dialog, body);
+    }
+
+    private void trackDraft(Dialog dialog, EditText input, ClipHistory.Entry entry) {
+        draft = input;
+        editing = entry;
+        dialog.setOnDismissListener(ignored -> {
+            if (draft == input) { draft = null; editing = null; }
+        });
     }
 
     private void selectImage() {
@@ -457,7 +552,7 @@ public final class MainActivity extends Activity {
         helpSection(body, "Android 当主机", "在同一 Wi-Fi 下开启「作为主机」，查看地址并复制配对码。Windows 在「设置」勾选「连接到 Android 主机」，或在另一台安卓设备填写这两项，然后保存。");
         helpSection(body, "Shizuku 后台同步", "安装 Shizuku。Android 10 用 USB 和电脑上的 ADB 启动。Android 11 及以上可在 Shizuku 里使用无线调试配对并启动。回到剪贴板，开启自动发送并授权 Shizuku。");
         helpLink(body, "查看 Shizuku 启动步骤", "https://shizuku.rikka.app/guide/setup/");
-        helpSection(body, "Tailscale 公网连接", "让两端加入同一个 Tailscale 网络，并都开启公网模式。把 Windows 设置中显示的 Tailscale 地址和原配对码填到安卓端，再保存连接。");
+        helpSection(body, "Tailscale 公网连接", "让两端加入同一个 Tailscale 网络。电脑勾选「使用 Tailscale 监听」，安卓开启公网模式。把 Windows 设置中显示的 Tailscale 地址和原配对码填到安卓端，再保存连接。");
         helpSection(body, "内网映射连接", "电脑关闭「使用 Tailscale 监听」。同一台电脑上的映射工具可把公网 TCP 端口转发到 127.0.0.1:47832。安卓开启公网模式，填入映射的公网 IP 或域名及端口，再用原配对码保存。");
         helpLink(body, "查看 Tailscale 安装说明", "https://tailscale.com/download");
         LinearLayout panel = dialogBody("如何上手");
@@ -485,232 +580,24 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void showHistory() {
+    private void showHistory() { showHistory(null); }
+
+    private void showHistory(HistoryDialog.State saved) {
         SyncService service = SyncService.running;
-        if (service == null) return;
-        LinearLayout body = dialogBody("剪贴板历史");
-        EditText query = field("搜索文字或图片", "");
-        query.setBackground(Style.surface(this, Style.WHITE, 12));
-        query.setSingleLine(true);
-        LinearLayout search = new LinearLayout(this);
-        search.addView(query, new LinearLayout.LayoutParams(0, -1, 1));
-        add(body, search, 0, dp(46));
-        int[] filter = {0};
-        LinearLayout dates = new LinearLayout(this);
-        add(body, dates, 8, dp(44));
-        LocalDate[] bounds = new LocalDate[2];
-        ZoneId zone = ZoneId.systemDefault();
-        DateTimeFormatter timestamp = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", java.util.Locale.ROOT);
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout rows = Style.column(this);
-        scroll.addView(rows);
-        add(body, scroll, 10, Math.min(dp(410), getResources().getDisplayMetrics().heightPixels / 2));
-        int[] counts = {10, 25, 50, 100};
-        int savedCount = prefs.getInt(Prefs.HISTORY_PAGE_SIZE, 50);
-        int[] pageSize = {savedCount >= 1 && savedCount <= 100 ? savedCount : 50};
-        int[] page = {0};
-        LinearLayout pagination = new LinearLayout(this);
-        TextView size = Style.action(this, "", false, () -> { });
-        TextView previous = Style.action(this, "上一页", false, () -> { });
-        TextView next = Style.action(this, "下一页", false, () -> { });
-        TextView pageLabel = Style.label(this, "", 12, Style.MUTED, false);
-        pageLabel.setGravity(Gravity.CENTER);
-        equal(pagination, size);
-        pagination.addView(pageLabel, new LinearLayout.LayoutParams(dp(42), -1));
-        equal(pagination, previous);
-        equal(pagination, next);
-        for (TextView button : new TextView[]{size, previous, next}) button.setPadding(0, 0, 0, 0);
-        add(body, pagination, 7, dp(40));
-        TextView feedback = Style.label(this, "", 13, Style.MUTED, false);
-        feedback.setGravity(Gravity.CENTER);
-        feedback.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        feedback.setVisibility(View.GONE);
-        add(body, feedback, 6, dp(28));
-        LinearLayout selectionActions = new LinearLayout(this);
-        add(body, selectionActions, 8, dp(44));
-        java.util.List<ClipHistory.Entry> entries = new java.util.ArrayList<>();
-        java.util.Set<String> selected = new java.util.HashSet<>();
-        java.util.Map<String, Runnable> previews = new java.util.HashMap<>();
-        java.util.Map<String, View> cards = new java.util.HashMap<>();
-        int[] copyCount = {0};
-        TextView cancel = Style.action(this, "取消多选", false, () -> { });
-        TextView preview = Style.action(this, "预览", false, () -> {
-            if (selected.size() != 1) return;
-            Runnable open = previews.get(selected.iterator().next());
-            if (open != null) open.run();
+        if (service == null) {
+            Toast.makeText(this, "同步服务正在启动", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        HistoryDialog history = new HistoryDialog(this, service);
+        refreshHistory = history::reload;
+        Runnable current = refreshHistory;
+        historyDialog = history;
+        history.open(saved, () -> {
+            if (refreshHistory == current) { refreshHistory = null; historyDialog = null; }
         });
-        TextView delete = Style.action(this, "删除", true, () ->
-                confirmHistoryDelete(service, new java.util.ArrayList<>(selected)));
-        equal(selectionActions, cancel);
-        equal(selectionActions, preview);
-        equal(selectionActions, delete);
-        Runnable updateSelection = () -> {
-            selected.retainAll(cards.keySet());
-            cards.forEach((key, card) -> card.setSelected(selected.contains(key)));
-            selectionActions.setVisibility(selected.isEmpty() ? View.GONE : View.VISIBLE);
-            delete.setText("删除 (" + selected.size() + ")");
-            preview.setVisibility(selected.size() == 1 ? View.VISIBLE : View.GONE);
-        };
-        Runnable refresh = () -> {
-            String term = query.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
-            rows.removeAllViews();
-            previews.clear();
-            cards.clear();
-            java.util.List<ClipHistory.Entry> matches = new java.util.ArrayList<>();
-            for (ClipHistory.Entry entry : entries) {
-                if (filter[0] != 0 && entry.kind != filter[0]) continue;
-                if (!entry.text.toLowerCase(java.util.Locale.ROOT).contains(term)) continue;
-                ZonedDateTime copied = entry.copiedAt == 0 ? null : Instant.ofEpochMilli(entry.copiedAt).atZone(zone);
-                LocalDate date = copied == null ? null : copied.toLocalDate();
-                if ((bounds[0] != null && (date == null || date.isBefore(bounds[0]))) ||
-                        (bounds[1] != null && (date == null || date.isAfter(bounds[1])))) continue;
-                matches.add(entry);
-            }
-            int pageCount = Math.max(1, (matches.size() + pageSize[0] - 1) / pageSize[0]);
-            page[0] = Math.max(0, Math.min(page[0], pageCount - 1));
-            size.setText("每页 " + pageSize[0] + " 条");
-            pageLabel.setText((page[0] + 1) + "/" + pageCount);
-            previous.setEnabled(page[0] > 0);
-            next.setEnabled(page[0] + 1 < pageCount);
-            previous.setAlpha(previous.isEnabled() ? 1f : 0.42f);
-            next.setAlpha(next.isEnabled() ? 1f : 0.42f);
-            int start = page[0] * pageSize[0];
-            for (ClipHistory.Entry entry : matches.subList(start, Math.min(start + pageSize[0], matches.size()))) {
-                LinearLayout card = Style.column(this);
-                cards.put(entry.key, card);
-                card.setFocusable(true);
-                android.graphics.drawable.StateListDrawable surface = new android.graphics.drawable.StateListDrawable();
-                surface.addState(new int[]{android.R.attr.state_selected}, Style.surface(this, Style.TINT, 14));
-                surface.addState(new int[0], Style.surface(this, Style.WHITE, 14));
-                card.setBackground(new android.graphics.drawable.RippleDrawable(
-                        android.content.res.ColorStateList.valueOf(0x283368ea), surface, null));
-                card.setPadding(dp(12), dp(10), dp(12), dp(8));
-                if (entry.kind == Wire.IMAGE) {
-                    card.setContentDescription(entry.compressionLabel != null ? "已压缩的图片记录" : "图片记录");
-                    previews.put(entry.key, addHistoryImage(card, service, entry));
-                }
-                else {
-                    TextView label = Style.label(this, entry.text, 15, Style.INK, false);
-                    label.setMaxLines(3);
-                    label.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                    add(card, label, 0, -2);
-                    previews.put(entry.key, () -> previewHistoryText(service, entry));
-                }
-                ZonedDateTime copied = entry.copiedAt == 0 ? null : Instant.ofEpochMilli(entry.copiedAt).atZone(zone);
-                String timeLabel = copied == null ? "复制时间未知" : timestamp.format(copied);
-                if (entry.compressionLabel != null) {
-                    String compression = entry.compressionLabel;
-                    add(card, Style.label(this, compression, 12, Style.BLUE, false), 5, -2);
-                }
-                add(card, Style.label(this, timeLabel, 12, Style.MUTED, false), 5, -2);
-                add(card, Style.label(this, "来自 " + (entry.source == null ? "未知设备" : entry.source),
-                        12, Style.MUTED, false), 2, -2);
-                card.setOnClickListener(view -> {
-                    if (!selected.isEmpty()) {
-                        if (!selected.remove(entry.key)) selected.add(entry.key);
-                        updateSelection.run();
-                        return;
-                    }
-                    service.copyHistory(entry, copiedSuccessfully -> {
-                        if (!feedback.isAttachedToWindow()) return;
-                        if (!copiedSuccessfully) {
-                            Toast.makeText(this, "无法复制该记录", Toast.LENGTH_SHORT).show();
-                            return;
-                        }
-                        int count = ++copyCount[0];
-                        feedback.setText(count == 1 ? "已复制" : "已复制x" + count);
-                        feedback.setVisibility(View.VISIBLE);
-                    });
-                });
-                card.setOnLongClickListener(view -> {
-                    selected.add(entry.key);
-                    updateSelection.run();
-                    return true;
-                });
-                add(rows, card, rows.getChildCount() == 0 ? 0 : 8, -2);
-            }
-            if (rows.getChildCount() == 0) {
-                TextView empty = Style.label(this, "暂无匹配记录", 14, Style.MUTED, false);
-                empty.setGravity(Gravity.CENTER);
-                add(rows, empty, 12, dp(68));
-            }
-            updateSelection.run();
-        };
-        Runnable changePage = () -> {
-            selected.clear();
-            refresh.run();
-            scroll.scrollTo(0, 0);
-        };
-        Runnable resetSelection = () -> {
-            page[0] = 0;
-            changePage.run();
-        };
-        previous.setOnClickListener(view -> { page[0]--; changePage.run(); });
-        next.setOnClickListener(view -> { page[0]++; changePage.run(); });
-        size.setOnClickListener(view -> {
-            int index = java.util.Arrays.binarySearch(counts, pageSize[0]);
-            pageSize[0] = counts[index < 0 ? 0 : (index + 1) % counts.length];
-            prefs.edit().putInt(Prefs.HISTORY_PAGE_SIZE, pageSize[0]).apply();
-            resetSelection.run();
-        });
-        TextView type = Style.action(this, "全部", false, () -> { });
-        type.setContentDescription("历史类型：全部");
-        LinearLayout.LayoutParams typeSize = new LinearLayout.LayoutParams(dp(72), -1);
-        typeSize.leftMargin = dp(8);
-        search.addView(type, typeSize);
-        type.setOnClickListener(view -> {
-            filter[0] = filter[0] == 0 ? Wire.TEXT : filter[0] == Wire.TEXT ? Wire.IMAGE : 0;
-            String name = filter[0] == Wire.TEXT ? "文字" : filter[0] == Wire.IMAGE ? "图片" : "全部";
-            type.setText(name);
-            type.setContentDescription("历史类型：" + name);
-            resetSelection.run();
-        });
-        cancel.setOnClickListener(view -> {
-            selected.clear();
-            updateSelection.run();
-        });
-        TextView from = historyDateButton("开始日期", 0, bounds, zone, resetSelection);
-        TextView until = historyDateButton("结束日期", 1, bounds, zone, resetSelection);
-        equal(dates, from);
-        equal(dates, until);
-        TextView reset = Style.action(this, "清除", false, () -> {
-            bounds[0] = bounds[1] = null;
-            from.setText("开始日期");
-            until.setText("结束日期");
-            resetSelection.run();
-        });
-        reset.setContentDescription("清除日期筛选");
-        reset.setPadding(0, 0, 0, 0);
-        LinearLayout.LayoutParams resetSize = new LinearLayout.LayoutParams(dp(52), -1);
-        resetSize.leftMargin = dp(8);
-        dates.addView(reset, resetSize);
-        query.addTextChangedListener(new android.text.TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { resetSelection.run(); }
-            @Override public void afterTextChanged(android.text.Editable value) { }
-        });
-        Dialog[] historyDialog = new Dialog[1];
-        Dialog dialog = appDialog(body, () -> {
-            if (selected.isEmpty()) historyDialog[0].dismiss();
-            else {
-                selected.clear();
-                updateSelection.run();
-            }
-        });
-        historyDialog[0] = dialog;
-        dialogActions(body, dialog, "关闭", null, null);
-        showDialog(dialog, body);
-        refreshHistory = () -> service.loadHistory(result -> {
-            if (!dialog.isShowing()) return;
-            entries.clear();
-            entries.addAll(result);
-            refresh.run();
-        });
-        dialog.setOnDismissListener(ignored -> refreshHistory = null);
-        refreshHistory.run();
     }
 
-    private TextView historyDateButton(String title, int index, LocalDate[] bounds, ZoneId zone, Runnable refresh) {
+    TextView historyDateButton(String title, int index, LocalDate[] bounds, ZoneId zone, Runnable refresh) {
         TextView button = Style.action(this, title, false, () -> {});
         button.setPadding(dp(4), 0, dp(4), 0);
         button.setSingleLine(true);
@@ -730,12 +617,13 @@ public final class MainActivity extends Activity {
                 if (index == 0) picker.getDatePicker().setMaxDate(limit);
                 else picker.getDatePicker().setMinDate(limit);
             }
+            track(picker);
             picker.show();
         });
         return button;
     }
 
-    private LinearLayout dialogBody(String title) {
+    LinearLayout dialogBody(String title) {
         LinearLayout body = Style.column(this);
         body.setPadding(dp(16), dp(15), dp(16), dp(14));
         body.setBackground(Style.surface(this, Style.BACKGROUND, 22));
@@ -751,7 +639,7 @@ public final class MainActivity extends Activity {
         return appDialog(body, null);
     }
 
-    private Dialog appDialog(LinearLayout body, Runnable close) {
+    Dialog appDialog(LinearLayout body, Runnable close) {
         Dialog dialog = close == null ? new Dialog(this) : new Dialog(this) {
             @Override public void onBackPressed() { close.run(); }
         };
@@ -763,21 +651,27 @@ public final class MainActivity extends Activity {
         return dialog;
     }
 
-    private void showDialog(Dialog dialog, LinearLayout body) {
+    void showDialog(Dialog dialog, LinearLayout body) {
+        track(dialog);
         dialog.show();
-        dialog.getWindow().setLayout(Math.min(dp(520),
-                getResources().getDisplayMetrics().widthPixels - dp(32)), -2);
+        int width = getResources().getDisplayMetrics().widthPixels;
+        int padding = width < dp(360) ? dp(16) : dp(30);
+        dialog.getWindow().setLayout(Math.min(dp(560), width - padding), -2);
         body.requestFocus();
     }
 
     private void dialogActions(LinearLayout body, Dialog dialog, String cancel, String confirm, Runnable action) {
         LinearLayout buttons = new LinearLayout(this);
         equal(buttons, Style.action(this, cancel, false, dialog::dismiss));
-        if (confirm != null) equal(buttons, Style.action(this, confirm, true, action));
+        if (confirm != null) {
+            TextView positive = Style.action(this, confirm, true, action);
+            if ("删除".equals(confirm)) positive.setBackground(Style.ripple(this, Style.DANGER, 12));
+            equal(buttons, positive);
+        }
         add(body, buttons, 12, dp(44));
     }
 
-    private void confirmHistoryDelete(SyncService service, java.util.List<String> keys) {
+    void confirmHistoryDelete(SyncService service, java.util.List<String> keys) {
         LinearLayout body = dialogBody("删除所选 " + keys.size() + " 条记录？");
         add(body, Style.label(this, "删除会同步到其他设备。", 14, Style.MUTED, false), 0, -2);
         Dialog dialog = appDialog(body);
@@ -788,13 +682,18 @@ public final class MainActivity extends Activity {
         showDialog(dialog, body);
     }
 
-    private void previewHistoryText(SyncService service, ClipHistory.Entry entry) {
+    void previewHistoryText(SyncService service, ClipHistory.Entry entry) {
+        previewHistoryText(service, entry, entry.text, null);
+    }
+
+    private void previewHistoryText(SyncService service, ClipHistory.Entry entry, String textDraft,
+            java.util.concurrent.CompletableFuture<String> savingDraft) {
         LinearLayout body = dialogBody("文字预览");
         EditText input = field("输入文字", entry.text);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         input.setGravity(Gravity.TOP | Gravity.START);
-        input.setBackground(Style.surface(this, Style.WHITE, 12));
-        add(body, input, 0, dp(160));
+        input.setBackground(Style.field(this, Style.WHITE));
+        body.addView(input, new LinearLayout.LayoutParams(-1, dp(160), 1));
         LinearLayout actions = new LinearLayout(this);
         add(body, actions, 12, dp(44));
 
@@ -812,11 +711,20 @@ public final class MainActivity extends Activity {
                     input.setError("文字超过大小限制");
                     return;
                 }
+                java.util.concurrent.CompletableFuture<String> result = new java.util.concurrent.CompletableFuture<>();
+                observe(result);
+                service.editHistory(entry, text, result::complete);
+            }
+
+            void observe(java.util.concurrent.CompletableFuture<String> result) {
+                pendingSave = result;
                 saving = true;
                 input.setEnabled(false);
                 save.setEnabled(false);
-                service.editHistory(entry, text, error -> {
-                    if (!dialog.isShowing()) return;
+                // Service completes on the main thread, including after a configuration change.
+                result.thenAccept(error -> {
+                    if (!dialog.isShowing() || pendingSave != result) return;
+                    pendingSave = null;
                     if (error == null) { dialog.dismiss(); return; }
                     saving = false;
                     input.setEnabled(true);
@@ -848,6 +756,7 @@ public final class MainActivity extends Activity {
         Editor editor = new Editor();
         editor.dialog = appDialog(body, editor::close);
         editor.dialog.setCanceledOnTouchOutside(false);
+        trackDraft(editor.dialog, input, entry);
         equal(actions, Style.action(this, "关闭", false, editor::close));
         editor.save = Style.action(this, "保存", true, editor::save);
         equal(actions, editor.save);
@@ -859,35 +768,9 @@ public final class MainActivity extends Activity {
             }
             @Override public void afterTextChanged(android.text.Editable value) { }
         });
+        if (!entry.text.equals(textDraft)) input.setText(textDraft);
         showDialog(editor.dialog, body);
-    }
-
-    private Runnable addHistoryImage(LinearLayout card, SyncService service, ClipHistory.Entry entry) {
-        android.widget.ImageView image = new android.widget.ImageView(this);
-        image.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
-        image.setBackground(Style.surface(this, Style.TINT, 10));
-        image.setClipToOutline(true);
-        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(dp(112), dp(72));
-        card.addView(image, size);
-        android.graphics.Bitmap[] thumbnail = new android.graphics.Bitmap[1];
-        Runnable togglePreview = () -> {
-            boolean expand = size.width != -1;
-            size.width = expand ? -1 : dp(112);
-            size.height = expand ? dp(240) : dp(72);
-            image.setLayoutParams(size);
-            if (!expand) image.setImageBitmap(thumbnail[0]);
-            if (expand) service.loadHistoryImage(entry, 1440, bitmap -> {
-                if (image.isAttachedToWindow() && size.width == -1 && bitmap != null) image.setImageBitmap(bitmap);
-            });
-        };
-        service.loadHistoryImage(entry, 176, bitmap -> {
-            thumbnail[0] = bitmap;
-            if (image.isAttachedToWindow() && size.width != -1) {
-                image.setImageBitmap(bitmap);
-                if (bitmap == null) image.setContentDescription("图片无法读取");
-            }
-        });
-        return togglePreview;
+        if (savingDraft != null) editor.observe(savingDraft);
     }
 
     private void refreshStatus() {
@@ -898,7 +781,13 @@ public final class MainActivity extends Activity {
             hostCode.setEnabled(ready);
             hostCode.setAlpha(ready ? 1f : 0.5f);
         }
-        if (status != null && service != null) status.setText(service.status());
+        if (status != null && service != null) {
+            String value = service.status();
+            if (!value.contentEquals(status.getText())) {
+                status.setText(value);
+                statusDot.setBackground(Style.surface(this, service.capturePeerConnected() ? 0xff129d76 : 0xffde9631, 4));
+            }
+        }
         if (auto == null || authorize == null) return;
         boolean ready = service != null && service.backgroundReady();
         auto.setText(ready ? "自动发送剪贴板" : "打开软件时自动发送剪贴板");
@@ -924,12 +813,18 @@ public final class MainActivity extends Activity {
         if (launch != null) startActivity(launch);
     }
 
-    private LinearLayout card(LinearLayout root, String title) {
+    private LinearLayout card(LinearLayout root, String title, String icon) {
         LinearLayout box = Style.column(this);
-        box.setBackground(Style.surface(this, Style.WHITE, 22));
-        box.setPadding(dp(16), dp(14), dp(16), dp(15));
-        box.addView(Style.label(this, title, 19, Style.INK, true));
-        add(root, box, 16, -2);
+        box.setBackground(Style.outline(this, Style.WHITE, Style.LINE, 18));
+        box.setPadding(dp(16), dp(16), dp(16), dp(16));
+        TextView header = Style.label(this, title, 17, Style.INK, true);
+        Style.icon(header, icon, Style.BLUE, 19);
+        box.addView(header);
+        boolean wide = root.getOrientation() == LinearLayout.HORIZONTAL;
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(wide ? 0 : -1, -2, wide ? 1 : 0);
+        params.topMargin = dp(14);
+        if (wide && root.getChildCount() > 0) params.leftMargin = dp(16);
+        root.addView(box, params);
         return box;
     }
 
@@ -939,8 +834,19 @@ public final class MainActivity extends Activity {
         item.setTextSize(15);
         item.setTextColor(Style.INK);
         int[][] states = {new int[]{android.R.attr.state_checked}, new int[]{}};
-        item.setThumbTintList(new android.content.res.ColorStateList(states, new int[]{Style.BLUE, 0xffe5e9f1}));
-        item.setTrackTintList(new android.content.res.ColorStateList(states, new int[]{0xffa8bbf7, 0xffb2bdcc}));
+        android.graphics.drawable.GradientDrawable thumb = Style.surface(this, Style.WHITE, 10);
+        thumb.setSize(dp(18), dp(18));
+        item.setThumbDrawable(new android.graphics.drawable.InsetDrawable(thumb, 0, dp(3), 0, dp(3)));
+        item.setShowText(false);
+        android.graphics.drawable.GradientDrawable track = Style.surface(this, Style.BLUE, 12);
+        track.setSize(dp(42), dp(24));
+        track.setPadding(dp(3), dp(3), dp(3), dp(3));
+        item.setTrackDrawable(track);
+        item.setThumbTintList(android.content.res.ColorStateList.valueOf(Style.WHITE));
+        item.setTrackTintList(new android.content.res.ColorStateList(states, new int[]{Style.BLUE, 0xffacb9cc}));
+        item.setSplitTrack(false);
+        item.setSwitchMinWidth(dp(42));
+        item.setSwitchPadding(dp(8));
         item.setMinHeight(dp(48));
         item.setChecked(checked);
         item.setGravity(Gravity.CENTER_VERTICAL);
@@ -948,7 +854,7 @@ public final class MainActivity extends Activity {
         return item;
     }
 
-    private EditText field(String hint, String value) {
+    EditText field(String hint, String value) {
         EditText entry = new EditText(this);
         entry.setHint(hint);
         entry.setText(value);
@@ -956,21 +862,21 @@ public final class MainActivity extends Activity {
         entry.setHintTextColor(Style.MUTED);
         entry.setTextSize(15);
         entry.setPadding(dp(13), dp(8), dp(13), dp(8));
-        entry.setBackground(Style.surface(this, Style.BACKGROUND, 13));
+        entry.setBackground(Style.field(this, Style.BACKGROUND));
         return entry;
     }
 
-    private void equal(LinearLayout row, View child) {
+    void equal(LinearLayout row, View child) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1);
         if (row.getChildCount() > 0) lp.leftMargin = dp(8);
         row.addView(child, lp);
     }
 
-    private void add(LinearLayout parent, View child, int margin, int height) {
+    void add(LinearLayout parent, View child, int margin, int height) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, height);
         lp.topMargin = dp(margin);
         parent.addView(child, lp);
     }
 
-    private int dp(int value) { return Style.dp(this, value); }
+    int dp(int value) { return Style.dp(this, value); }
 }

@@ -1,6 +1,5 @@
 package clip;
 
-import android.content.Context;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -10,13 +9,22 @@ final class ClipHistory {
     private static final int IMAGE_HISTORY_LIMIT = 50;
     static final String SAVE_IMAGES = "historyImages";
     private final File folder;
-    private final Context context;
+    private final java.util.function.BooleanSupplier saveImages;
     private final Map<String, Entry> records = new HashMap<>();
     private final Set<String> deleted = new HashSet<>();
+    private final Map<String, Entry> texts = new HashMap<>(), images = new HashMap<>();
+    private static final Comparator<Entry> NEWEST = (a, b) -> {
+        int valid = Boolean.compare(b.copiedAt != 0, a.copiedAt != 0);
+        return valid == 0 ? b.key.compareTo(a.key) : valid;
+    };
+    private final SortedSet<Entry> ordered = new TreeSet<>(NEWEST);
+    private List<Entry> snapshot;
 
-    ClipHistory(Context context) {
-        this.context = context.getApplicationContext();
-        folder = new File(context.getFilesDir(), "history");
+    private Map<String, Entry> index(Entry entry) { return entry.kind == Wire.IMAGE ? images : texts; }
+
+    ClipHistory(File folder, java.util.function.BooleanSupplier saveImages) {
+        this.saveImages = saveImages;
+        this.folder = folder;
         File[] files = folder.listFiles();
         if (files == null) return;
         for (File file : files) {
@@ -33,13 +41,13 @@ final class ClipHistory {
                 else records.put(key, new Entry(file, key, frame));
             } catch (IOException ignored) { }
         }
-        Set<String> texts = new HashSet<>();
-        Set<String> images = new HashSet<>();
-        try {
-            for (Entry entry : entries())
-                if (!(entry.kind == Wire.IMAGE ? images : texts).add(entry.contentKey)) delete(entry.key);
-            trimImages(new ArrayList<>());
-        } catch (IOException ignored) { }
+        ordered.addAll(records.values());
+        for (Entry entry : new ArrayList<>(ordered)) {
+            if (index(entry).putIfAbsent(entry.contentKey, entry) != null) {
+                try { delete(entry.key); } catch (IOException ignored) { }
+            }
+        }
+        try { trimImages(new ArrayList<>()); } catch (IOException ignored) { }
     }
 
     synchronized List<Wire.Frame> apply(Wire.Frame frame, boolean local) throws IOException {
@@ -50,17 +58,11 @@ final class ClipHistory {
             return changes;
         }
         if (deleted.contains(key) || records.containsKey(key) ||
-                (frame.kind == Wire.IMAGE && local && !Prefs.get(context).getBoolean(SAVE_IMAGES, false))) return changes;
+                (frame.kind == Wire.IMAGE && local && !saveImages.getAsBoolean())) return changes;
         File file = new File(folder, key + ".clip");
         Entry incoming = new Entry(file, key, frame);
-        Entry duplicate = null;
-        for (Entry entry : records.values()) {
-            if (entry.kind == incoming.kind && entry.contentKey.equals(incoming.contentKey)) {
-                duplicate = entry;
-                break;
-            }
-        }
-        if (duplicate != null && order(duplicate.key).compareTo(order(key)) > 0) {
+        Entry duplicate = index(incoming).get(incoming.contentKey);
+        if (duplicate != null && NEWEST.compare(duplicate, incoming) < 0) {
             if (delete(key)) changes.add(tombstone(key));
             return changes;
         }
@@ -71,6 +73,9 @@ final class ClipHistory {
             Files.move(pending.toPath(), file.toPath());
         } finally { pending.delete(); }
         records.put(key, incoming);
+        index(incoming).put(incoming.contentKey, incoming);
+        ordered.add(incoming);
+        snapshot = null;
         changes.add(asHistory(frame));
         if (duplicate != null && delete(duplicate.key)) changes.add(tombstone(duplicate.key));
         if (incoming.kind == Wire.IMAGE) trimImages(changes);
@@ -94,15 +99,28 @@ final class ClipHistory {
     }
 
     synchronized List<Entry> entries() {
-        List<Entry> result = new ArrayList<>(records.values());
-        result.sort(Comparator.comparing((Entry entry) -> order(entry.key)).reversed());
-        return result;
+        if (snapshot == null) snapshot = Collections.unmodifiableList(new ArrayList<>(ordered));
+        return snapshot;
+    }
+
+    // The snapshot is immutable. Filtering must not hold the lock used by network receivers.
+    static List<Entry> filter(List<Entry> all, String query, int kind, long start, long end) {
+        String term = query.trim().toLowerCase(Locale.ROOT);
+        if (term.isEmpty() && kind == 0 && start == 0 && end == 0) return all;
+        List<Entry> matches = new ArrayList<>();
+        for (Entry entry : all) {
+            if (kind != 0 && kind != entry.kind) continue;
+            if ((start != 0 || end != 0) && (entry.copiedAt == 0 ||
+                    start != 0 && entry.copiedAt < start || end != 0 && entry.copiedAt >= end)) continue;
+            if (!term.isEmpty() && !entry.text.toLowerCase(Locale.ROOT).contains(term)) continue;
+            matches.add(entry);
+        }
+        return matches;
     }
 
     synchronized byte[] imageInventory() {
         ByteArrayOutputStream ids = new ByteArrayOutputStream();
-        for (Entry entry : records.values()) {
-            if (entry.kind != Wire.IMAGE) continue;
+        for (Entry entry : images.values()) {
             byte[] id = tombstone(entry.key).id;
             ids.write(id, 0, id.length);
             if (ids.size() == IMAGE_HISTORY_LIMIT * Wire.ID_SIZE) break;
@@ -120,8 +138,11 @@ final class ClipHistory {
         for (String key : tombstones) sender.send(tombstone(key));
         for (Entry entry : snapshot) {
             Wire.Frame frame;
-            synchronized (this) { frame = records.containsKey(entry.key) ? read(entry.file) : null; }
-            if (frame != null) sender.send(asHistory(frame));
+            try { frame = read(entry.file); }
+            catch (IOException unreadable) { continue; }
+            if (frame.kind != entry.kind || !key(frame.id).equals(entry.key)) continue;
+            synchronized (this) { if (!records.containsKey(entry.key)) continue; }
+            sender.send(asHistory(frame));
         }
     }
 
@@ -136,17 +157,21 @@ final class ClipHistory {
         if (!marker.createNewFile() && !marker.isFile()) throw new IOException("Cannot delete history item");
         deleted.add(key);
         Entry previous = records.remove(key);
-        if (previous != null) previous.file.delete();
+        if (previous != null) {
+            index(previous).remove(previous.contentKey, previous);
+            ordered.remove(previous);
+            snapshot = null;
+            previous.file.delete();
+        }
         return true;
     }
 
     private void trimImages(List<Wire.Frame> changes) throws IOException {
-        List<Entry> images = new ArrayList<>();
-        for (Entry entry : records.values())
-            if (entry.kind == Wire.IMAGE) images.add(entry);
-        images.sort(Comparator.comparing((Entry entry) -> order(entry.key)).reversed());
-        for (int i = IMAGE_HISTORY_LIMIT; i < images.size(); i++) {
-            String key = images.get(i).key;
+        if (images.size() <= IMAGE_HISTORY_LIMIT) return;
+        List<Entry> sorted = new ArrayList<>(images.values());
+        sorted.sort(NEWEST);
+        for (int i = IMAGE_HISTORY_LIMIT; i < sorted.size(); i++) {
+            String key = sorted.get(i).key;
             if (delete(key)) changes.add(tombstone(key));
         }
     }
@@ -167,10 +192,6 @@ final class ClipHistory {
             chars[2 * i + 1] = digits.charAt(id[i] & 15);
         }
         return new String(chars);
-    }
-
-    private static String order(String key) {
-        return (copyTime(key) != 0 ? "1" : "0") + key;
     }
 
     private static long copyTime(String key) {

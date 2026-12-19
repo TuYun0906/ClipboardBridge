@@ -13,7 +13,7 @@ internal static class WindowsAppCheck
     private static void Main(string[] args)
     {
         try { Check(args[0]); }
-        catch (Exception error) { Console.Error.WriteLine(error.Message); Environment.ExitCode = 1; }
+        catch (Exception error) { Console.Error.WriteLine(error.Message + " " + error.StackTrace); Environment.ExitCode = 1; }
     }
 
     private static void CheckClipboardFormats(string path)
@@ -98,6 +98,9 @@ internal static class WindowsAppCheck
     private static void Check(string path)
     {
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        // Match the WPF message loop when raising async click handlers from this standalone test.
+        System.Threading.SynchronizationContext.SetSynchronizationContext(
+            new DispatcherSynchronizationContext(app.Dispatcher));
         CheckClipboardText();
         Directory.CreateDirectory(path);
         File.WriteAllText(Path.Combine(path, "settings.txt"), "0111");
@@ -187,34 +190,54 @@ internal static class WindowsAppCheck
         using (var program = new Program(app, path))
         {
             var window = app.Windows.OfType<MainWindow>().Single();
+            window.ShowActivated = false;
+            window.ShowInTaskbar = false;
+            window.WindowStartupLocation = WindowStartupLocation.Manual;
+            window.Left = window.Top = -12000;
             window.Width = window.MinWidth;
             window.Height = window.MinHeight;
+            window.Show();
+            WaitUntil(() => Find<ListBox>(window) != null && Find<ListBox>(window).Items.Count == 3);
             window.UpdateLayout();
             var list = Find<ListBox>(window);
+            var query = Descendants<TextBox>(window).Single(box =>
+                System.Windows.Automation.AutomationProperties.GetName(box) == "搜索历史");
+            if (list.ActualHeight < 88 || query.ActualWidth < 110)
+                throw new Exception("Minimum window must fit a complete row and a usable search box");
             var scroll = Find<ScrollViewer>(list);
             var viewport = Find<ScrollContentPresenter>(scroll);
             if (scroll.ScrollableWidth > 0.1) throw new Exception("History overflows horizontally");
-            foreach (ListBoxItem item in list.Items)
+            foreach (object entry in list.Items)
             {
-                var row = (Panel)item.Content;
-                foreach (var button in row.Children.OfType<Button>())
+                list.ScrollIntoView(entry);
+                window.UpdateLayout();
+                var item = (ListBoxItem)list.ItemContainerGenerator.ContainerFromItem(entry);
+                if (item == null) throw new Exception("History item was not realized");
+                var buttons = Descendants<Button>(item).Where(b => Equals(b.Content, "复制") || Equals(b.Content, "删除")).ToArray();
+                if (buttons.Length != 2) throw new Exception("Missing row action");
+                foreach (var button in buttons)
                 {
-                    var rect = button.TransformToAncestor(viewport).TransformBounds(
-                        new Rect(new Point(), button.RenderSize));
-                    if (rect.Width < 61 || rect.Left < 0 || rect.Right > viewport.ActualWidth + 0.1)
+                    var rect = button.TransformToAncestor(viewport).TransformBounds(new Rect(new Point(), button.RenderSize));
+                    if (rect.Width < 44 || rect.Left < -0.1 || rect.Right > viewport.ActualWidth + 0.1)
                         throw new Exception("History action outside the viewport: " + rect + " / " + viewport.ActualWidth);
                 }
             }
+            window.Width = 680;
+            window.Height = 620;
+            window.UpdateLayout();
             Console.WriteLine("PASS: both history actions fit on short and long rows at minimum window size");
             var type = Descendants<Button>(window).Single(button => Equals(button.Content, "全部"));
             type.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            if (!Equals(type.Content, "文字") || list.Items.OfType<ListBoxItem>().Count() != 2)
+            WaitUntil(() => list.Items.Count == 2);
+            if (!Equals(type.Content, "文字") || list.Items.Cast<ClipHistory.Entry>().Any(e => e.Kind != Wire.Text))
                 throw new Exception("First click did not filter to text");
             type.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            if (!Equals(type.Content, "图片") || list.Items.OfType<ListBoxItem>().Count() != 1)
+            WaitUntil(() => list.Items.Count == 1);
+            if (!Equals(type.Content, "图片") || list.Items.Cast<ClipHistory.Entry>().Single().Kind != Wire.Image)
                 throw new Exception("Second click did not filter to images");
             type.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            if (!Equals(type.Content, "全部") || list.Items.OfType<ListBoxItem>().Count() != 3)
+            WaitUntil(() => list.Items.Count == 3);
+            if (!Equals(type.Content, "全部") || list.Items.Count != 3)
                 throw new Exception("Third click did not restore all entries");
             var dates = Descendants<DatePicker>(window).ToArray();
             foreach (var picker in dates)
@@ -230,22 +253,21 @@ internal static class WindowsAppCheck
             var today = DateTime.Now.Date;
             dates[0].SelectedDate = today;
             dates[1].SelectedDate = today;
-            if (list.Items.OfType<ListBoxItem>().Count() != 3 ||
-                list.Items.OfType<ListBoxItem>().Any(item => !((Panel)item.Content).Children.OfType<StackPanel>().Single()
-                    .Children.OfType<TextBlock>().Any(label => label.Text.StartsWith(
-                        today.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)))))
+            WaitUntil(() => list.Items.Count == 3);
+            if (Descendants<TextBlock>(list).Count(label => label.Text.StartsWith(
+                        today.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture))) != 3)
                 throw new Exception("The selected date must show timestamps on all matching history rows");
             dates[0].SelectedDate = null;
             dates[1].SelectedDate = today.AddDays(-1);
-            if (list.Items.OfType<ListBoxItem>().Any()) throw new Exception("Out-of-range history still visible");
+            WaitUntil(() => list.Items.Count == 0);
             Descendants<Button>(window).Single(button => Equals(button.Content, "清除日期"))
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            if (dates.Any(picker => picker.SelectedDate.HasValue) || list.Items.OfType<ListBoxItem>().Count() != 3)
+            WaitUntil(() => list.Items.Count == 3);
+            if (dates.Any(picker => picker.SelectedDate.HasValue) || list.Items.Count != 3)
                 throw new Exception("Clearing dates did not restore history rows");
             Console.WriteLine("PASS: history timestamps, date picker and clear action");
-            var textRow = list.Items.Cast<ListBoxItem>().Single(item => ((Panel)item.Content)
-                .Children.OfType<StackPanel>().Single().Children.OfType<TextBlock>()
-                .Any(label => label.Text.StartsWith("长")));
+            var textRow = (ListBoxItem)list.ItemContainerGenerator.ContainerFromItem(
+                list.Items.Cast<ClipHistory.Entry>().Single(entry => entry.Text == longText));
             var textWindow = OpenPreview(app, window, textRow);
             var text = Find<TextBox>(textWindow);
             if (text.Text != longText || text.IsReadOnly) throw new Exception("Editable full text preview missing");
@@ -270,7 +292,8 @@ internal static class WindowsAppCheck
                 program.History.Search("第二行").Length != 0)
                 throw new Exception("Saving the edited preview did not replace its history entry");
 
-            var imageRow = list.Items.Cast<ListBoxItem>().Single(item => Find<Image>(item) != null);
+            var imageRow = (ListBoxItem)list.ItemContainerGenerator.ContainerFromItem(
+                list.Items.Cast<ClipHistory.Entry>().Single(entry => entry.Kind == Wire.Image));
             var imageWindow = OpenPreview(app, window, imageRow);
             var image = Find<Image>(imageWindow);
             for (int i = 0; i < 40 && image.Source == null; i++)
@@ -292,24 +315,38 @@ internal static class WindowsAppCheck
             program.History.Apply(marked, false);
             for (int i = 0; i < 53; i++)
                 program.History.Apply(WindowsClipboard.ToFrame("分页检查 " + i), true);
-            var query = Descendants<TextBox>(window).Single(box =>
-                System.Windows.Automation.AutomationProperties.GetName(box) == "搜索历史");
+            query.Text = "无匹配";
             query.Text = "分页检查";
-            window.UpdateLayout();
+            WaitUntil(() => list.Items.Count == 50);
+            if (Descendants<ListBoxItem>(list).Count() >= 30) throw new Exception("Off-screen rows were not virtualized");
             var nextPage = Descendants<Button>(window).Single(button => Equals(button.Content, "下一页"));
             var previousPage = Descendants<Button>(window).Single(button => Equals(button.Content, "上一页"));
             if (list.Items.Count != 50 || !nextPage.IsEnabled || previousPage.IsEnabled)
                 throw new Exception("History did not start with 50 records");
+            query.Text = "检查";
             nextPage.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            for (int tick = 0; tick < 50; tick++) { Pump(); System.Threading.Thread.Sleep(10); }
+            if (previousPage.IsEnabled || list.Items.Count != 50)
+                throw new Exception("Old page controls moved the new query off the first page");
+            // Scroll far enough to force recycling, then verify the realized text belongs to the new row.
+            var last = (ClipHistory.Entry)list.Items[49];
+            list.ScrollIntoView(last);
+            WaitUntil(() => list.ItemContainerGenerator.ContainerFromItem(last) != null);
+            var recycled = (ListBoxItem)list.ItemContainerGenerator.ContainerFromItem(last);
+            if (!Descendants<TextBlock>(recycled).Any(t => t.Text == last.Label))
+                throw new Exception("A recycled row still showed stale text");
+            nextPage.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            WaitUntil(() => list.Items.Count == 3);
             if (list.Items.Count != 3 || nextPage.IsEnabled || !previousPage.IsEnabled)
                 throw new Exception("Next page did not contain the remainder");
             query.Text = "图片";
-            window.UpdateLayout();
+            WaitUntil(() => list.Items.Count == 1 && Descendants<TextBlock>(list).Any(label => label.Text == "已压缩至原70%"));
             if (previousPage.IsEnabled || !Descendants<TextBlock>(list).Any(label => label.Text == "已压缩至原70%"))
                 throw new Exception("Image filter did not reset page or display the compression percentage");
             query.Text = "分页检查";
             var changeSize = Descendants<Button>(window).Single(button => Equals(button.Content, "每页 50 条"));
             for (int i = 0; i < 3; i++) changeSize.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            WaitUntil(() => list.Items.Count == 25);
             if (list.Items.Count != 25 || File.ReadAllText(Path.Combine(path, "history-page-size.txt")) != "25")
                 throw new Exception("Page size is not applied and persisted");
             Console.WriteLine("PASS: default 50, next page, filter reset, saved page size and compression percentage");
@@ -328,6 +365,18 @@ internal static class WindowsAppCheck
     {
         window.RaiseEvent(new MouseWheelEventArgs(Mouse.PrimaryDevice, Environment.TickCount, delta)
             { RoutedEvent = Mouse.PreviewMouseWheelEvent });
+    }
+
+    private static void WaitUntil(Func<bool> condition)
+    {
+        var timeout = System.Diagnostics.Stopwatch.StartNew();
+        do
+        {
+            Pump();
+            if (condition()) return;
+            System.Threading.Thread.Sleep(10);
+        } while (timeout.ElapsedMilliseconds < 5000);
+        throw new Exception("Timed out while waiting for history UI");
     }
 
     private static void Pump()

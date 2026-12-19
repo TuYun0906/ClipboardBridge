@@ -269,7 +269,8 @@ internal sealed class SyncClient : ISyncConnection
                     lock (gate)
                     {
                         if (link != current) throw new IOException("Connection changed");
-                        if (images.Count > 0 && sentImage == null) urgent = sentImage = images.Peek();
+                        if (pending != null && pending != sent) urgent = sent = pending;
+                        else if (images.Count > 0 && sentImage == null) urgent = sentImage = images.Peek();
                     }
                     if (urgent != null) current.Send(urgent);
                     current.Send(entry);

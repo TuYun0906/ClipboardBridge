@@ -26,6 +26,16 @@ $key = if ($SigningKey) { (Resolve-Path -LiteralPath $SigningKey).Path } else { 
 $resources = Join-Path $build 'resources.zip'
 
 function Run([string]$Executable, [string[]]$Arguments) {
+    # Some SDK executables on Windows cannot open absolute paths containing Chinese characters.
+    # Keep JVM and SDK locations absolute, but use project-relative paths for native tools.
+    if ($Executable -match '(aapt2|aidl|zipalign)\.exe$') {
+        $base = (Get-Location).Path
+        $Arguments = foreach ($arg in $Arguments) {
+            if ([IO.Path]::IsPathFullyQualified($arg) -and $arg -match '[^\x00-\x7f]') {
+                [IO.Path]::GetRelativePath($base, $arg)
+            } else { $arg }
+        }
+    }
     & $Executable @Arguments
     if ($LASTEXITCODE) { throw "$Executable failed with exit code $LASTEXITCODE" }
 }

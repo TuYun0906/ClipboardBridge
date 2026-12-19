@@ -420,7 +420,7 @@ internal sealed class WindowsClipboard : IDisposable
     private static extern bool CloseClipboard();
 
     [DllImport("user32.dll")]
-    private static extern uint GetClipboardSequenceNumber();
+    internal static extern uint GetClipboardSequenceNumber();
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetClipboardData(uint format);

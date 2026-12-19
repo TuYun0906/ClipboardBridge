@@ -234,7 +234,8 @@ final class SyncClient implements Closeable {
                     Wire.Frame urgent;
                     synchronized (lock) {
                         if (link != current) throw new IOException("Connection changed");
-                        urgent = !images.isEmpty() && sentImage == null ? (sentImage = images.peek()) : null;
+                        if (pending != null && pending != sent) urgent = sent = pending;
+                        else urgent = !images.isEmpty() && sentImage == null ? (sentImage = images.peek()) : null;
                     }
                     if (urgent != null) current.send(urgent);
                     current.send(entry);

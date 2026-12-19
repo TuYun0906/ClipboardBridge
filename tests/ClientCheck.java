@@ -37,6 +37,14 @@ final class ClientCheck {
                 if (!socket.isConnected() || socket.isClosed()) throw new AssertionError("Inactive transport");
                 configured.incrementAndGet();
             });
+            client.replayWith(sender -> {
+                if (configured.get() < 2) return;
+                sender.send(new Wire.Frame(Wire.HISTORY_TEXT, new byte[16], new byte[]{1}));
+                byte[] liveId = new byte[16];
+                liveId[0] = 5;
+                client.submit(new Wire.Frame(Wire.TEXT, liveId, "同步时新复制".getBytes(StandardCharsets.UTF_8)));
+                sender.send(new Wire.Frame(Wire.HISTORY_TEXT, new byte[16], new byte[]{2}));
+            });
             client.start();
             if (!received.await(12, TimeUnit.SECONDS)) throw new AssertionError("Reconnect timed out");
             if (!delivered.await(4, TimeUnit.SECONDS)) throw new AssertionError("No image delivery callback");

@@ -24,13 +24,17 @@ internal sealed class Program : IDisposable
     internal int HistoryPageSize { get; private set; }
     private readonly Identity identity;
     private readonly MainWindow window;
-    private readonly Forms.NotifyIcon tray;
+    private Forms.NotifyIcon tray;
     private readonly Icon trayIcon;
-    private readonly WindowsClipboard clipboard;
+    private WindowsClipboard clipboard;
     private readonly TaskScheduler encoding = new ConcurrentExclusiveSchedulerPair().ExclusiveScheduler;
     private volatile ISyncConnection connection;
+    private readonly TaskCompletionSource<bool> started = new TaskCompletionSource<bool>();
     private IPAddress address;
     private bool disposed;
+    private int historyUpdateQueued;
+    private readonly System.Windows.Threading.DispatcherTimer feedbackTimer =
+        new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
     private bool exiting;
     internal bool Exiting { get { return exiting; } }
     internal ClipHistory History { get; private set; }
@@ -70,8 +74,10 @@ internal sealed class Program : IDisposable
     private void SetFeedback(string value)
     {
         if (disposed) return;
+        feedbackTimer.Stop();
         Feedback = value;
         window.RefreshStatus();
+        if (!String.IsNullOrEmpty(value) && !value.StartsWith("正在", StringComparison.Ordinal)) feedbackTimer.Start();
     }
 
     [STAThread]
@@ -93,6 +99,7 @@ internal sealed class Program : IDisposable
                 bool startHidden = args.Contains("--startup");
                 using (var program = new Program(app, directory, startHidden))
                 {
+                    program.Start();
                     if (!startHidden) InheritStartup();
                     app.Run();
                 }
@@ -122,13 +129,18 @@ internal sealed class Program : IDisposable
         Automatic = options.Length > 0 && options[0] == '1';
         PublicMode = options.Length > 1 && options[1] == '1';
         ShowWindow = !startHidden;
-        History = new ClipHistory(Path.Combine(directory, "history"));
+        History = new ClipHistory(Path.Combine(directory, "history"), true);
         History.SaveImages = lines[0].Length > 3 && lines[0][3] == '1';
         CompressImages = lines[0].Length > 4 && lines[0][4] == '1';
         using (var stream = typeof(Program).Assembly.GetManifestResourceStream("Clipboard.ico"))
         using (var icon = new Icon(stream, 32, 32)) trayIcon = (Icon)icon.Clone();
 
         window = new MainWindow(this);
+        feedbackTimer.Tick += (s, e) => SetFeedback(null);
+    }
+
+    private void Start()
+    {
         clipboard = new WindowsClipboard(content => QueueContent(content, Automatic));
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("显示窗口", null, delegate { SetVisible(true); });
@@ -138,9 +150,22 @@ internal sealed class Program : IDisposable
             Text = "跨设备剪贴板", Icon = trayIcon, ContextMenuStrip = menu, Visible = true
         };
         tray.MouseClick += (sender, args) => { if (args.Button == Forms.MouseButtons.Left) SetVisible(true); };
-        NetworkChange.NetworkAddressChanged += NetworkChanged;
-        Listen(true);
         if (ShowWindow) window.Show();
+        SetStatus("正在读取历史记录…");
+        History.Ready.ContinueWith(task => app.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (disposed) return;
+            if (task.IsFaulted)
+            {
+                System.Diagnostics.Trace.WriteLine(task.Exception.GetBaseException().GetType().Name);
+                started.TrySetResult(false);
+                SetStatus("无法读取历史记录，请检查文件权限");
+                return;
+            }
+            NetworkChange.NetworkAddressChanged += NetworkChanged;
+            try { Listen(false); }
+            finally { started.TrySetResult(true); }
+        })));
     }
 
     private static string ReadRemoteCode(string value)
@@ -168,7 +193,7 @@ internal sealed class Program : IDisposable
         PublicMode = publicMode;
         History.SaveImages = saveImages;
         SetVisible(visible);
-        if (changed) Listen(true);
+        if (changed && History.Ready.Status == TaskStatus.RanToCompletion) Listen(true);
         try
         {
             string encoded = RemoteCode == "" ? "" : Convert.ToBase64String(
@@ -250,10 +275,29 @@ internal sealed class Program : IDisposable
             CancellationToken.None, TaskCreationOptions.None, encoding);
     }
 
-    internal void CopyHistory(string path)
+    private int copyRequest;
+
+    internal async void CopyHistory(ClipHistory.Entry entry)
     {
-        try { Clipboard.SetDataObject(WindowsClipboard.ToClipboardData(ClipHistory.Read(path)), false); }
-        catch (Exception error) { SetStatus("复制失败：" + error.Message); }
+        int request = ++copyRequest;
+        uint before = WindowsClipboard.GetClipboardSequenceNumber();
+        try
+        {
+            DataObject data = entry.Kind == Wire.Text ? WindowsClipboard.InternalText(entry.Text) :
+                await Task.Run(() => WindowsClipboard.ToClipboardData(ClipHistory.Read(entry.Path)));
+            if (disposed || request != copyRequest) return;
+            if (WindowsClipboard.GetClipboardSequenceNumber() != before)
+            {
+                SetFeedback("剪贴板已有新内容，请重新复制");
+                return;
+            }
+            Clipboard.SetDataObject(data, false);
+            SetFeedback("已复制");
+        }
+        catch (Exception error)
+        {
+            if (request == copyRequest) SetFeedback("复制失败：" + error.Message);
+        }
     }
 
     internal Task<bool> EditHistory(string key, string text)
@@ -282,19 +326,22 @@ internal sealed class Program : IDisposable
     {
         if (publish != null)
             foreach (Frame change in changes) publish(change);
-        if (changes.Length > 0) app.Dispatcher.BeginInvoke(new Action(() =>
+        if (changes.Length == 0 || Interlocked.Exchange(ref historyUpdateQueued, 1) != 0) return;
+        app.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
         {
-            if (HistoryChanged != null) HistoryChanged();
+            Interlocked.Exchange(ref historyUpdateQueued, 0);
+            if (!disposed && HistoryChanged != null) HistoryChanged();
         }));
     }
 
-    internal void CopyPairingCode()
+    internal bool CopyPairingCode()
     {
         try
         {
             Clipboard.SetDataObject(WindowsClipboard.InternalText(identity.PairingCode), false);
+            return true;
         }
-        catch (ExternalException) { MessageBox.Show("剪贴板正忙，请稍后重试。", "剪贴板"); }
+        catch (ExternalException) { MessageBox.Show("剪贴板正忙，请稍后重试。", "剪贴板"); return false; }
     }
 
     internal void Send(object content) { SendMany(new[] { content }, false); }
@@ -317,6 +364,7 @@ internal sealed class Program : IDisposable
 
     private void QueueContent(object content, bool send, Action<bool> complete = null)
     {
+        bool starting = send && !started.Task.IsCompleted;
         ISyncConnection target = send ? connection : null;
         bool compress = send && CompressImages;
         Task.Factory.StartNew(delegate
@@ -324,6 +372,8 @@ internal sealed class Program : IDisposable
             try
             {
                 Frame frame = WindowsClipboard.ToFrame(content, compress).WithSource(DeviceName);
+                // Preserve a copy made while the history index is loading. Only the encoding queue waits.
+                if (starting && started.Task.Result) target = connection;
                 if (target != null)
                 {
                     if (frame.Kind == Wire.Image && History.SaveImages)
@@ -479,12 +529,17 @@ internal sealed class Program : IDisposable
     public void Dispose()
     {
         disposed = true;
+        started.TrySetResult(false);
+        feedbackTimer.Stop();
         NetworkChange.NetworkAddressChanged -= NetworkChanged;
         if (connection != null) connection.Dispose();
-        clipboard.Dispose();
-        tray.Visible = false;
-        tray.ContextMenuStrip.Dispose();
-        tray.Dispose();
+        if (clipboard != null) clipboard.Dispose();
+        if (tray != null)
+        {
+            tray.Visible = false;
+            tray.ContextMenuStrip.Dispose();
+            tray.Dispose();
+        }
         trayIcon.Dispose();
         identity.Dispose();
     }

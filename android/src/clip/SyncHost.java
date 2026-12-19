@@ -292,7 +292,8 @@ final class SyncHost implements Closeable {
                     Wire.Frame urgent = null;
                     synchronized (this) {
                         if (peer.link != link) throw new IOException("Connection changed");
-                        if (!peer.images.isEmpty() && peer.sentImage == null) {
+                        if (peer.pending != null && peer.pending != peer.sent) urgent = peer.sent = peer.pending;
+                        else if (!peer.images.isEmpty() && peer.sentImage == null) {
                             peer.sentImage = peer.images.peek();
                             urgent = peer.sentImage.frame;
                         }

@@ -56,6 +56,14 @@ static class TlsCheck
                         link.Send(new Frame(Wire.Ack, latest.Id, new byte[0]));
                         link.Send(new Frame(Wire.Ack, capture.Id, new byte[0]));
                         link.Send(new Frame(Wire.Ack, capture.Id, new byte[0]));
+                        Frame first = link.Read(), live = link.Read(), last = link.Read();
+                        if (first.Kind != Wire.HistoryText || live.Kind != Wire.Text || live.Id[0] != 5 ||
+                            last.Kind != Wire.HistoryText || last.Data[0] != 2)
+                        {
+                            Console.Error.WriteLine("Live text waited behind history replay");
+                            return;
+                        }
+                        link.Send(new Frame(Wire.Ack, live.Id, new byte[0]));
                         byte[] id = Guid.NewGuid().ToByteArray();
                         link.Send(new Frame(Wire.Text, id, Encoding.UTF8.GetBytes("已收到")));
                         Frame confirmation = link.Read();

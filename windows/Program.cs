@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media;
 using Forms = System.Windows.Forms;
 
 internal sealed class Program : IDisposable
@@ -84,6 +85,12 @@ internal sealed class Program : IDisposable
     [STAThread]
     private static void Main(string[] args)
     {
+        // Keep WPF from creating a long-lived D3D9 device. NVIDIA Advanced Optimus
+        // treats processes with a DX9 rendering context as blockers for dynamic
+        // display-mode switching, even while the app is minimized to the tray.
+        // This must run before any Window, Visual, or other WPF rendering object
+        // is created.
+        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
         bool first;
         using (var mutex = new Mutex(true, @"Local\ClipBridge.Clipboard", out first))
         {
